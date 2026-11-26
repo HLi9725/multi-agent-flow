@@ -129,6 +129,8 @@ _RUNNER_CONTROL_PATHSPECS = (
     ":(exclude,glob).yy-flow/runner_checkpoints/**",
     ":(exclude,glob).yy-flow/runner_evidence/**",
     ":(exclude,glob).yy-flow/runner_artifacts/**",
+    ":(exclude,glob)workflow_policies/**",
+    ":(exclude,glob).yy-flow/workflow_policies/**",
 )
 
 
@@ -2286,7 +2288,7 @@ class ProductionRunner:
 
         try:
             diff_out = subprocess.check_output(
-                ["git", "diff", expected_candidate, "--", ".", ":(exclude,glob)user_data/board.json*", ":(exclude,glob)user_data/locks/**", ":(exclude,glob)user_data/logs/**", ":(exclude,glob).yy-flow/user_data/board.json*", ":(exclude,glob).yy-flow/user_data/locks/**", ":(exclude,glob).yy-flow/user_data/logs/**"],
+                ["git", "diff", expected_candidate, "--", ".", ":(exclude,glob)user_data/board.json*", ":(exclude,glob)user_data/locks/**", ":(exclude,glob)user_data/logs/**", ":(exclude,glob).yy-flow/user_data/board.json*", ":(exclude,glob).yy-flow/user_data/locks/**", ":(exclude,glob).yy-flow/user_data/logs/**", ":(exclude,glob)workflow_policies/**", ":(exclude,glob).yy-flow/workflow_policies/**"],
                 cwd=worktree_dir,
                 stderr=subprocess.DEVNULL,
                 encoding="utf-8",
@@ -2299,7 +2301,7 @@ class ProductionRunner:
 
         try:
             cached_diff = subprocess.check_output(
-                ["git", "diff", "--cached", "--", ".", ":(exclude,glob)user_data/board.json*", ":(exclude,glob)user_data/locks/**", ":(exclude,glob)user_data/logs/**", ":(exclude,glob).yy-flow/user_data/board.json*", ":(exclude,glob).yy-flow/user_data/locks/**", ":(exclude,glob).yy-flow/user_data/logs/**"],
+                ["git", "diff", "--cached", "--", ".", ":(exclude,glob)user_data/board.json*", ":(exclude,glob)user_data/locks/**", ":(exclude,glob)user_data/logs/**", ":(exclude,glob).yy-flow/user_data/board.json*", ":(exclude,glob).yy-flow/user_data/locks/**", ":(exclude,glob).yy-flow/user_data/logs/**", ":(exclude,glob)workflow_policies/**", ":(exclude,glob).yy-flow/workflow_policies/**"],
                 cwd=worktree_dir,
                 stderr=subprocess.DEVNULL,
                 encoding="utf-8",
@@ -2337,7 +2339,7 @@ class ProductionRunner:
                 normalized_rel = file_rel.replace("\\", "/").rstrip("/")
                 path_parts = tuple(part for part in normalized_rel.split("/") if part)
                 is_runner_control = bool(re.match(
-                    r"^(?:\.yy-flow/)?(?:user_data/(?:board\.json|logs/|locks/)|runner_artifacts/)",
+                    r"^(?:\.yy-flow/)?(?:user_data/(?:board\.json|logs/|locks/)|runner_artifacts/|workflow_policies/)",
                     normalized_rel,
                 ))
                 is_safe_cache = (

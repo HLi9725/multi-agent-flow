@@ -13,7 +13,6 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 
 import yaml
 
@@ -115,7 +114,8 @@ class TestTransitionWritesNodes:
     def test_full_lifecycle_nodes(self, tmp_path):
         board, cfg = self._setup(tmp_path)
         steps = [
-            ("--create", "--task-name", "节点E2E", "--role", "PM", "--assignee", "李开发"),
+            ("--create", "--task-name", "节点E2E", "--role", "PM", "--assignee", "李开发",
+             "--execution-mode", "legacy-single"),
             ("--task-id", "T0001", "--role", "DEV", "--from-status", "待开始",
              "--to-status", "进行中", "--assignee", "李开发"),
             ("--task-id", "T0001", "--role", "DEV", "--from-status", "进行中",
@@ -135,7 +135,7 @@ class TestTransitionWritesNodes:
 
         card = json.loads(board.read_text(encoding="utf-8"))[0]
         assert card["status"] == "已验收"
-        node_lines = [l for l in card["process"].split("\n") if "-N" in l]
+        node_lines = [line for line in card["process"].split("\n") if "-N" in line]
         assert len(node_lines) == 5  # 5 次流转；建单不占节点号
         for i, line in enumerate(node_lines, start=1):
             assert f"T0001-N{i:02d}" in line
@@ -206,10 +206,10 @@ class TestFrontendSortLogic:
             "[t] [T0001-N02] [R] 2",
         ]
 
-        def node_seq_of(l):
+        def node_seq_of(line):
             # 与 board.js 同式
             import re
-            mm = re.search(r"\[(T\d+)-N(\d+)\]", l)
+            mm = re.search(r"\[(T\d+)-N(\d+)\]", line)
             return int(mm.group(2)) if mm else -1
 
         sorted_lines = sorted(lines, key=node_seq_of)

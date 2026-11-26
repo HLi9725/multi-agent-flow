@@ -106,9 +106,10 @@ def _prepare(tmp: Path):
                 "uncovered_risks": [],
                 "defects": [],
             }
-            digest = lambda value: __import__("hashlib").sha256(
-                json.dumps(value, ensure_ascii=False, sort_keys=True).encode("utf-8")
-            ).hexdigest()
+            def digest(value):
+                return __import__("hashlib").sha256(
+                    json.dumps(value, ensure_ascii=False, sort_keys=True).encode("utf-8")
+                ).hexdigest()
             results = [{"command": command, "exit_code": 0, "output_hash": "d" * 64} for command in commands]
             extra.update({
                 "qa_decision": "PASS",
@@ -166,6 +167,8 @@ def _prepare(tmp: Path):
         test_commands=("python -m pytest",),
         acceptance_criteria_items=spec.acceptance_criteria_items,
     )
+    from scripts._lib.core.workflow_policy import record_execution_mode
+    record_execution_mode(str(repo), "T0778", "standard")
     store = RunnerCheckpointStore(data_root=str(repo), project_root=str(repo), project_id=project_id)
     store.save_checkpoint(RunnerCheckpoint(
         task_id="T0778",
@@ -181,7 +184,10 @@ def _prepare(tmp: Path):
         reviewer_invocation_id="inv_reviewer",
         qa_invocation_id="inv_qa",
         execution_spec_snapshot=_execution_spec_snapshot(spec),
-        execution_options={"test_commands": ["python -m pytest"]},
+        execution_options={
+            "test_commands": ["python -m pytest"],
+            "workflow_policy": {"execution_mode": "standard", "profile_id": "standard"},
+        },
     ))
     from scripts._lib.mcp.acceptance import _os_user
     registry_path = repo / "mcp_registry.json"
@@ -995,7 +1001,13 @@ def test_lite_and_docs_short_runner_acceptance_stay_compatible(tmp_path: Path) -
             ),
         ))
         options = dict(checkpoint.execution_options)
-        options["workflow_policy"] = {"profile_id": profile}
+        options["workflow_policy"] = {"profile_id": profile, "execution_mode": profile}
+        policy_path = repo / "workflow_policies" / "T0778.json"
+        policy_path.write_text(json.dumps({
+            "task_id": "T0778",
+            "execution_mode": profile,
+            "profile_id": profile,
+        }, ensure_ascii=False), encoding="utf-8")
         store.save_checkpoint(RunnerCheckpoint(
             task_id="T0778",
             project_id=project_id,

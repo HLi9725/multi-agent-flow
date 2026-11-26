@@ -21,7 +21,6 @@ from sync_pr_status import (
     query_pr_status,
     sync_blocked_prs,
     format_pm_notification_card,
-    format_terminal_summary,
 )
 
 
@@ -128,7 +127,15 @@ def mock_pr_board_env(tmp_path):
     return str(proj_dir)
 
 
-def test_sync_blocked_prs_auto_unblock(mock_pr_board_env):
+def _register_sync_contract(project_dir):
+    from _lib.core.workflow_policy import record_execution_mode
+    for task_id in ("T0010", "T0011"):
+        record_execution_mode(project_dir, task_id, "legacy-single")
+
+
+def test_sync_blocked_prs_auto_unblock(mock_pr_board_env, monkeypatch):
+    monkeypatch.setenv("YY_FLOW_PROJECT_ROOT", mock_pr_board_env)
+    _register_sync_contract(mock_pr_board_env)
     """测试检测到 PR MERGED 后自动解除阻塞推进至【已完成】并记录审计"""
     # 模拟 PR #42 已合并，PR #43 处于 OPEN
     def mock_query(pr_ref, repo=None, project_dir=None):
@@ -179,7 +186,9 @@ def test_sync_blocked_prs_auto_unblock(mock_pr_board_env):
         assert "严经理" in notify_card
 
 
-def test_sync_blocked_prs_closed_auto_reject(mock_pr_board_env):
+def test_sync_blocked_prs_closed_auto_reject(mock_pr_board_env, monkeypatch):
+    monkeypatch.setenv("YY_FLOW_PROJECT_ROOT", mock_pr_board_env)
+    _register_sync_contract(mock_pr_board_env)
     """测试检测到 PR CLOSED 后自动退回为【已退回】"""
     def mock_query(pr_ref, repo=None, project_dir=None):
         return {

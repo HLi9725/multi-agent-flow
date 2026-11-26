@@ -11,6 +11,8 @@ def is_control_path(path: str) -> bool:
         or path.startswith("user_data/board.json")
         or path.startswith(("user_data/locks/", "user_data/logs/"))
         or path == "config/workflow.config.yaml"
+        or path == "workflow_policies" or path.startswith("workflow_policies/")
+        or path.startswith(".yy-flow/workflow_policies/")
     )
 
 

@@ -817,8 +817,8 @@ def test_qa_source_immutability_committed_changes_fails_closed(mock_git_repo, tm
     ag_adapter = AntigravityAdapter(is_real_host=True)
     registry.register(ag_adapter, ag_manifest)
 
-    evidence_store = EvidenceStore(root_dir=str(data_root / "evidence"))
-    checkpoint_store = RunnerCheckpointStore(data_root=str(data_root), project_root=str(repo_dir), project_id="test_repo")
+    evidence_store = EvidenceStore(root_dir=str(repo_dir / "user_data" / "runner_evidence"))
+    checkpoint_store = RunnerCheckpointStore(data_root=str(repo_dir), project_root=str(repo_dir), project_id="test_repo")
 
     runner = ProductionRunner(
         registry=registry,
@@ -826,7 +826,16 @@ def test_qa_source_immutability_committed_changes_fails_closed(mock_git_repo, tm
         checkpoint_store=checkpoint_store,
     )
 
-    spec = load_task_execution_spec(project_root=str(repo_dir), task_id="T0066", authority_root=str(repo_dir))
+    spec = load_task_execution_spec(
+        project_root=str(repo_dir),
+        task_id="T0066",
+        authority_root=str(repo_dir),
+        overrides={
+            "workflow_profile": "standard",
+            "test_command": "python -m pytest test_smoke.py",
+            "test_commands": ("python -m pytest test_smoke.py",),
+        },
+    )
 
     result = runner.start(spec)
     assert result.success is False

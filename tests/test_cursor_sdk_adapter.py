@@ -16,7 +16,6 @@ import yaml
 
 from scripts._lib.core.adapter_registry import AdapterRegistry
 from scripts._lib.core.agent_schema import (
-    AgentCancelledError,
     AgentHandle,
     AgentInvalidHandleError,
     AgentNotSupportedError,
@@ -29,7 +28,6 @@ from scripts._lib.core.agent_schema import (
     HostCapabilities,
 )
 from scripts._lib.core.adapter_manifest import (
-    AdapterManifest,
     AuthBoundaryType,
     BillingBoundaryType,
     HostSurface,
@@ -49,8 +47,6 @@ from scripts._lib.core.runner_schema import (
     TaskExecutionSpec,
 )
 from scripts._lib.core.adapter_conformance import (
-    assert_capabilities_conformance,
-    assert_handle_conformance,
     assert_manifest_conformance,
     assert_zero_side_effects,
     run_adapter_conformance_suite,
@@ -61,10 +57,8 @@ from scripts._lib.hosts.cursor_sdk_adapter import (
 )
 from tests.fixtures.cursor_sdk import fake_cursor_sdk
 from tests.fixtures.cursor_sdk.fake_cursor_sdk import (
-    Agent,
     AuthenticationError,
     ConfigurationError,
-    CursorAgentError,
     FakeCursorSdkState,
     RateLimitError,
 )
@@ -92,7 +86,7 @@ def test_cursor_sdk_manifest_structure_and_conformance():
 
 def test_cursor_sdk_adapter_capabilities_zero_side_effects():
     adapter = CursorSdkAdapter(is_real_host=False, sdk_module=fake_cursor_sdk)
-    manifest = create_cursor_sdk_manifest()
+    create_cursor_sdk_manifest()
 
     assert_zero_side_effects(adapter)
 
@@ -508,9 +502,9 @@ def test_runner_full_e2e_with_cursor_sdk(mock_repo, tmp_path, monkeypatch):
     manifest = create_cursor_sdk_manifest()
     reg.register(fake_adapter, manifest)
 
-    evidence_store = EvidenceStore(root_dir=str(data_root / "evidence"))
+    evidence_store = EvidenceStore(root_dir=str(repo_dir / "user_data" / "runner_evidence"))
     evidence_gate = EvidenceGate(store=evidence_store, project_root=str(repo_dir))
-    checkpoint_store = RunnerCheckpointStore(data_root=str(data_root), project_root=str(repo_dir), project_id="test-proj")
+    checkpoint_store = RunnerCheckpointStore(data_root=str(repo_dir), project_root=str(repo_dir), project_id="test-proj")
     progress_events = []
 
     runner = ProductionRunner(
@@ -532,16 +526,20 @@ def test_runner_full_e2e_with_cursor_sdk(mock_repo, tmp_path, monkeypatch):
         requirement_text="需求: 增加功能",
         acceptance_criteria=ac_text,
         acceptance_criteria_hash=ac_hash,
+        requirement_hash=hashlib.sha256("需求: 增加功能。验收标准: 测试通过".encode("utf-8")).hexdigest(),
         task_version="1.0",
         status_at_read="待开始",
         baseline_commit=head_sha,
         builder_adapter_id="cursor_sdk",
         reviewer_adapter_id="cursor_sdk",
         qa_adapter_id="cursor_sdk",
-        workspace_mode="inherit",
-        test_command="python -m pytest test_app.py -q",
+        workspace_mode="branch",
+        worktree_root=str(tmp_path / "cursor-e2e-worktrees"),
+        test_command="python -m pytest test_app.py",
+        test_commands=("python -m pytest test_app.py",),
         cursor_model="composer-2.5",
         cursor_runtime="local",
+        workflow_profile="standard",
     )
 
     result = runner.start(spec)
@@ -647,9 +645,9 @@ def test_runner_mixed_host_cursor_builder_with_other_hosts(mock_repo, tmp_path, 
     reg.register(fake_cursor_adapter, cursor_manifest)
     reg.register(CodexQAAdapter(adapter_id="codex_cli", is_real_host=True), qa_manifest)
 
-    evidence_store = EvidenceStore(root_dir=str(data_root / "evidence"))
+    evidence_store = EvidenceStore(root_dir=str(repo_dir / "user_data" / "runner_evidence"))
     evidence_gate = EvidenceGate(store=evidence_store, project_root=str(repo_dir))
-    checkpoint_store = RunnerCheckpointStore(data_root=str(data_root), project_root=str(repo_dir), project_id="test-proj")
+    checkpoint_store = RunnerCheckpointStore(data_root=str(repo_dir), project_root=str(repo_dir), project_id="test-proj")
 
     runner = ProductionRunner(
         registry=reg,
@@ -669,16 +667,20 @@ def test_runner_mixed_host_cursor_builder_with_other_hosts(mock_repo, tmp_path, 
         requirement_text="需求: 增加功能",
         acceptance_criteria=ac_text,
         acceptance_criteria_hash=ac_hash,
+        requirement_hash=hashlib.sha256("需求: 增加功能。验收标准: 测试通过".encode("utf-8")).hexdigest(),
         task_version="1.0",
         status_at_read="待开始",
         baseline_commit=head_sha,
         builder_adapter_id="cursor_sdk",
         reviewer_adapter_id="cursor_sdk",
         qa_adapter_id="codex_cli",
-        workspace_mode="inherit",
-        test_command="python -m pytest test_app.py -q",
+        workspace_mode="branch",
+        worktree_root=os.path.join(os.environ.get("TEMP", "C:/Temp"), "y" + str(os.getpid())),
+        test_command="python -m pytest test_app.py",
+        test_commands=("python -m pytest test_app.py",),
         cursor_model="composer-2.5",
         cursor_runtime="local",
+        workflow_profile="standard",
     )
 
     result = runner.start(spec)
