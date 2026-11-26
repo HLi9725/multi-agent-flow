@@ -640,7 +640,15 @@ def _summarize_qa_command_output(command: str, exit_code: int, output: str) -> D
         matches = re.findall(pattern, output)
         if matches:
             counts[label] = int(matches[-1])
+    parsed_counts = None
+    try:
+        from .required_proof import parse_suite_counts
+        parsed_counts = parse_suite_counts(output)
+    except Exception:
+        parsed_counts = {"collected": None, "executed": None, "compile_failed": False}
     no_tests = bool(re.search(r"(?i)\b(?:no tests? (?:ran|found)|collected 0 items)\b", output))
+    if parsed_counts.get("collected") == 0 or parsed_counts.get("executed") == 0:
+        no_tests = True
     parts = [f"exit_code={exit_code}"]
     parts.extend(f"{name}={value}" for name, value in counts.items())
     if no_tests:
@@ -650,6 +658,9 @@ def _summarize_qa_command_output(command: str, exit_code: int, output: str) -> D
     return {
         "text": "; ".join(parts),
         "counts": counts,
+        "collected": parsed_counts.get("collected") if parsed_counts else None,
+        "executed": parsed_counts.get("executed") if parsed_counts else None,
+        "compile_failed": bool(parsed_counts.get("compile_failed")) if parsed_counts else False,
         "no_tests_detected": no_tests,
         "output_chars": len(output),
         "command": command,
@@ -4582,6 +4593,9 @@ class ProductionRunner:
                         "output_hash": output_hash,
                         "summary": execution_summary["text"],
                         "counts": execution_summary["counts"],
+                        "collected": execution_summary.get("collected"),
+                        "executed": execution_summary.get("executed"),
+                        "compile_failed": execution_summary.get("compile_failed"),
                         "no_tests_detected": execution_summary["no_tests_detected"],
                     })
                     qa_command_evidence.append({
@@ -4594,6 +4608,9 @@ class ProductionRunner:
                         "output_chars": execution_summary["output_chars"],
                         "summary": execution_summary["text"],
                         "counts": execution_summary["counts"],
+                        "collected": execution_summary.get("collected"),
+                        "executed": execution_summary.get("executed"),
+                        "compile_failed": execution_summary.get("compile_failed"),
                         "no_tests_detected": execution_summary["no_tests_detected"],
                         "output_excerpt": masked_output[-12000:],
                         "output_truncated": len(masked_output) > 12000,
@@ -4941,10 +4958,27 @@ class ProductionRunner:
                 )
 
             test_exit_codes = tuple(item["exit_code"] for item in command_results)
+            from .required_proof import freeze_required_proof, judge_required_proof
+            frozen_proof = freeze_required_proof(
+                [item.criterion_id for item in spec.acceptance_criteria_items],
+                [str(item.get("command") or "") for item in command_results],
+                spec.execution_options.get("optional_offline_commands", ())
+                if isinstance(getattr(spec, "execution_options", None), Mapping) else (),
+                candidate_commit=candidate_commit,
+            )
+            proof = judge_required_proof(
+                frozen_proof,
+                command_results,
+                candidate_commit=candidate_commit,
+                reviewer_passed=bool(qa_reviewer_security_scan),
+                pm_summary="",
+                frontend_passed=False,
+            )
             commands_passed = (
                 bool(test_exit_codes)
                 and all(code == 0 for code in test_exit_codes)
                 and not any(item.get("no_tests_detected") for item in command_results)
+                and proof["allowed"]
             )
             qa_passed = qa_output.decision == "PASS" and commands_passed
             qa_protocol_failure = _has_protocol_defect(
