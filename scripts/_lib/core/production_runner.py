@@ -4,7 +4,7 @@ scripts/_lib/core/production_runner.py
 Universal Production Orchestration Runner for multi-agent-flow.
 Production-grade universal automatic runner for arbitrary projects and tasks.
 """
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 import hashlib
 import json
 import os
@@ -26,36 +26,24 @@ except Exception:
         from scripts import paths
     except Exception:
         import paths
-from ..boards.board_adapter_factory import get_board_adapter
-from ..boards.offline_board_adapter import OfflineBoardAdapter
 from .command_observation import observe_command
 from .adapter_manifest import (
-    AdapterManifest,
-    AuthBoundaryType,
-    BillingBoundaryType,
-    ExecutionMode,
-    HostSurface,
-    PlatformVerification,
     VerificationLevel,
 )
 from .adapter_registry import AdapterRegistry
 from .builder_git import assert_safe_index, candidate_paths, stage_candidate, workspace_fingerprint
 from .agent_schema import (
     AgentHandle,
-    AgentInvalidHandleError,
     AgentPermissionRequiredError,
     AgentRequest,
     AgentResult,
     AgentStatus,
     AgentTimeoutError,
-    CapabilitySupport,
-    ConfirmationRequest,
     ConfirmationResult,
     HostCapabilities,
 )
 from .evidence_gate import EvidenceGate, EvidenceValidationContext
 from .evidence_schema import (
-    ArtifactRecord,
     EvidenceError,
     EvidenceGateError,
     EvidenceMetadata,
@@ -64,17 +52,7 @@ from .evidence_schema import (
 )
 from .evidence_store import EvidenceStore
 from .orchestrator import (
-    BuilderToReviewerHandover,
-    DefectRejectionHandover,
     Orchestrator,
-    ReviewerToQAHandover,
-    TaskExecutionSession,
-)
-from .orchestrator_schema import (
-    OrchestrationMode,
-    OrchestrationRole,
-    OrchestrationState,
-    UserAcceptanceRequest,
 )
 from .runner_checkpoint_store import RunnerCheckpointStore, _validate_task_id
 from .runner_schema import (
@@ -2952,6 +2930,9 @@ class ProductionRunner:
             start_role in ("REVIEWER", "QA", "VERIFIER", "RUNNER") and candidate_commit is not None
         )
         skip_reviewer = (start_role == "QA" and candidate_commit is not None)
+        # 预算耗尽时写当前阶段，而不是开局那次静态 start_role。
+        # 打回 Builder 或协议重试 continue 之后，阶段会在回到循环顶之前更新。
+        active_stage = start_role
 
         if existing_checkpoint is not None and start_role == "BUILDER" and current_board_status == "已退回":
             reclaimed, reclaim_error = self._do_state_transition(
@@ -2971,7 +2952,7 @@ class ProductionRunner:
                 pause_message = f"Task exhausted max total attempts ({spec.max_total_attempts}); used {total_attempts}. Explicitly increase --max-total-attempts to continue. Paused at NEEDS_USER_INPUT."
                 checkpoint = replace(
                     checkpoint, state=RunnerState.NEEDS_USER_INPUT.value,
-                    current_role=start_role, total_attempts=total_attempts,
+                    current_role=active_stage, total_attempts=total_attempts,
                     evidence_ids=tuple(evidence_ids), defects_history=tuple(defects_history),
                     execution_options=_execution_options_from_spec(spec),
                     last_error=pause_message, updated_at=time.time(),
@@ -2993,7 +2974,7 @@ class ProductionRunner:
                 pause_message = f"Task exceeded wall clock timeout ({spec.total_wall_clock_timeout_seconds}s). Paused at NEEDS_USER_INPUT."
                 checkpoint = replace(
                     checkpoint, state=RunnerState.NEEDS_USER_INPUT.value,
-                    current_role=start_role, total_attempts=total_attempts,
+                    current_role=active_stage, total_attempts=total_attempts,
                     evidence_ids=tuple(evidence_ids), defects_history=tuple(defects_history),
                     active_elapsed_seconds=active_elapsed,
                     execution_options=_execution_options_from_spec(spec),
@@ -3026,6 +3007,7 @@ class ProductionRunner:
             # STAGE 1: CODEX BUILDER
             # ==========================================
             if not skip_builder:
+                active_stage = "BUILDER"
                 is_builder_resume = bool(
                     existing_checkpoint
                     and existing_checkpoint.builder_session_id
@@ -3631,6 +3613,7 @@ class ProductionRunner:
                     total_attempts = payload["total_attempts"]
                     defects_history = list(checkpoint.defects_history)
                     start_role = "BUILDER"
+                    active_stage = "BUILDER"
                     skip_builder = False
                     skip_reviewer = False
                     continue
@@ -3679,6 +3662,7 @@ class ProductionRunner:
                         total_attempts = payload["total_attempts"]
                         defects_history = list(checkpoint.defects_history)
                         start_role = "BUILDER"
+                        active_stage = "BUILDER"
                         skip_builder = False
                         skip_reviewer = False
                         continue
@@ -3687,6 +3671,7 @@ class ProductionRunner:
             # STAGE 2: ANTIGRAVITY REVIEWER
             # ==========================================
             if not skip_reviewer:
+                active_stage = "REVIEWER"
                 saved_policy = dict(checkpoint.execution_options.get("workflow_policy") or {})
                 if not independent_review_allowed(saved_policy):
                     pause_message = "Lite 不得进入独立审查，请使用 Verifier。"
@@ -4099,6 +4084,7 @@ class ProductionRunner:
                             message=pause_message,
                             diagnostics={"defects": defects_history},
                         )
+                    active_stage = "REVIEWER"
                     skip_builder = True
                     skip_reviewer = False
                     continue
@@ -4235,6 +4221,25 @@ class ProductionRunner:
                         "summary": review_output.summary,
                     })
                     if review_exhausted:
+                        pause_message = (
+                            f"Reviewer rejected candidate and exceeded max review cycles "
+                            f"({spec.max_review_cycles}). Paused at NEEDS_USER_INPUT."
+                        )
+                        checkpoint = replace(
+                            checkpoint,
+                            state=RunnerState.NEEDS_USER_INPUT.value,
+                            current_role="BUILDER",
+                            candidate_commit=candidate_commit,
+                            candidate_generation=candidate_generation,
+                            review_cycle=review_cycle,
+                            qa_cycle=qa_cycle,
+                            total_attempts=total_attempts,
+                            evidence_ids=tuple(evidence_ids),
+                            defects_history=tuple(defects_history),
+                            last_error=pause_message,
+                            updated_at=time.time(),
+                        )
+                        self.checkpoint_store.save_checkpoint(checkpoint)
                         return RunnerResult(
                             success=False,
                             state=RunnerState.NEEDS_USER_INPUT.value,
@@ -4242,9 +4247,10 @@ class ProductionRunner:
                             candidate_commit=candidate_commit,
                             candidate_generation=candidate_generation,
                             evidence_ids=tuple(evidence_ids),
-                            message=f"Reviewer rejected candidate and exceeded max review cycles ({spec.max_review_cycles}). Paused at NEEDS_USER_INPUT.",
+                            message=pause_message,
                             diagnostics={"defects": defects_history},
                         )
+                    active_stage = "BUILDER"
                     skip_builder = False
                     skip_reviewer = False
                     continue
@@ -4254,6 +4260,7 @@ class ProductionRunner:
             # ==========================================
             # STAGE 3: CODEX QA
             # ==========================================
+            active_stage = "QA"
             if qa_cycle >= spec.max_qa_cycles:
                 pause_message = (
                     f"QA retry budget already exhausted ({qa_cycle}/{spec.max_qa_cycles}); "
@@ -5020,6 +5027,7 @@ class ProductionRunner:
                     updated_at=time.time(),
                 )
                 self.checkpoint_store.save_checkpoint(checkpoint)
+                active_stage = "QA"
                 skip_builder = True
                 skip_reviewer = True
                 continue
@@ -5186,6 +5194,25 @@ class ProductionRunner:
                     "protocol_diagnostic": qa_protocol_fallback_diagnostic,
                 })
                 if qa_exhausted:
+                    pause_message = (
+                        f"QA semantic or command gate failed and exceeded max QA cycles "
+                        f"({spec.max_qa_cycles}). Paused at NEEDS_USER_INPUT."
+                    )
+                    checkpoint = replace(
+                        checkpoint,
+                        state=RunnerState.NEEDS_USER_INPUT.value,
+                        current_role="BUILDER",
+                        candidate_commit=candidate_commit,
+                        candidate_generation=candidate_generation,
+                        review_cycle=review_cycle,
+                        qa_cycle=qa_cycle,
+                        total_attempts=total_attempts,
+                        evidence_ids=tuple(evidence_ids),
+                        defects_history=tuple(defects_history),
+                        last_error=pause_message,
+                        updated_at=time.time(),
+                    )
+                    self.checkpoint_store.save_checkpoint(checkpoint)
                     return RunnerResult(
                         success=False,
                         state=RunnerState.NEEDS_USER_INPUT.value,
@@ -5193,9 +5220,10 @@ class ProductionRunner:
                         candidate_commit=candidate_commit,
                         candidate_generation=candidate_generation,
                         evidence_ids=tuple(evidence_ids),
-                        message=f"QA semantic or command gate failed and exceeded max QA cycles ({spec.max_qa_cycles}). Paused at NEEDS_USER_INPUT.",
+                        message=pause_message,
                         diagnostics={"defects": defects_history},
                     )
+                active_stage = "BUILDER"
                 skip_builder = False
                 skip_reviewer = False
                 continue
@@ -5448,6 +5476,13 @@ class ProductionRunner:
                 task_id=task_id,
                 message=f"Cannot resume: No checkpoint found for task {task_id}.",
             )
+
+        # 证据目录始终挂在调用方传入的项目根，不随 worktree 改变。
+        # 空 evidence_ids 也要先建好，避免后面把 spec.project_root 换成 worktree 后再懒加载。
+        if self.evidence_store is None:
+            evidence_dir = os.path.join(project_root, "user_data", "runner_evidence")
+            os.makedirs(evidence_dir, exist_ok=True)
+            self.evidence_store = EvidenceStore(root_dir=evidence_dir)
 
         effective_overrides = dict(ckpt.execution_options)
         effective_overrides.update(overrides or {})

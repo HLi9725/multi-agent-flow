@@ -9,7 +9,6 @@ import json
 import os
 import re
 import sys
-import tempfile
 import time
 import uuid
 from typing import Any, Dict, Optional, Tuple
@@ -31,6 +30,28 @@ from .runner_schema import RunnerCheckpoint
 
 class CheckpointStoreError(Exception):
     pass
+
+
+def _replace_publish(temp_path: str, target_path: str, attempts: int = 5) -> None:
+    """发布临时文件。Windows 上 os.replace 遇到共享冲突时做有界退避。
+
+    只重试 PermissionError，且仅在 Windows。其他错误立即抛出，避免把
+    永久性失败拖成超时。退避上限 5 次，间隔 0.05s 起、封顶 0.4s。
+    """
+    delay = 0.05
+    last_error = None
+    for attempt in range(attempts):
+        try:
+            os.replace(temp_path, target_path)
+            return
+        except PermissionError as exc:
+            last_error = exc
+            if sys.platform != "win32" or attempt + 1 >= attempts:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, 0.4)
+    if last_error is not None:
+        raise last_error
 
 
 def _validate_task_id(task_id: str) -> str:
@@ -133,7 +154,7 @@ class RunnerCheckpointStore:
                     raise CheckpointStoreError(
                         f"Refusing to overwrite durable cancellation for {checkpoint.task_id}."
                     )
-            os.replace(temp_path, target_path)
+            _replace_publish(temp_path, target_path)
         except Exception as e:
             if os.path.exists(temp_path):
                 try:
