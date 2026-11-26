@@ -7,7 +7,6 @@ import json
 import hashlib
 import os
 import subprocess
-import tempfile
 import threading
 import time
 from dataclasses import replace
@@ -526,6 +525,18 @@ def test_runner_resume_breakpoint_and_integrity_verification(tmp_path, monkeypat
         checkpoint_store=checkpoint_store,
     )
 
+    exclude = repo_dir / ".git" / "info" / "exclude"
+    exclude.write_text(exclude.read_text(encoding="utf-8") + "\nworkflow_policies/\n", encoding="utf-8")
+    legacy_policy = repo_dir / "workflow_policies"
+    legacy_policy.mkdir(exist_ok=True)
+    (legacy_policy / "T0099.json").write_text(
+        json.dumps(
+            {"task_id": "T0099", "execution_mode": "legacy-single", "profile_id": "legacy-single"},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
     res = runner.resume(project_root=str(repo_dir), task_id="T0099", authority_root=str(repo_dir))
     assert res.success is True
     assert builder_called is False  # 断点在 Reviewer，Builder 不被重复调用
@@ -650,7 +661,8 @@ def test_accept_replays_same_sha_evidence_and_records_user_confirmation(tmp_path
                 'uncovered_risks': [], 'defects': [],
                 'test_commands': [{'command': cmd} for cmd in commands],
             }
-            digest = lambda value: hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+            def digest(value):
+                return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
             extra.update({
                 "qa_decision": "PASS", "acceptance_criteria_hash": "c" * 64,
                 "test_exit_codes": [0, 0], "uncovered_risk_count": 0, "defect_count": 0,
@@ -685,6 +697,8 @@ def test_accept_replays_same_sha_evidence_and_records_user_confirmation(tmp_path
         task_version="1", status_at_read="已完成", requirement_hash="r" * 64,
         baseline_commit=baseline, workspace_mode="inherit", test_commands=("python -m pytest",),
     )
+    from scripts._lib.core.workflow_policy import record_execution_mode
+    record_execution_mode(str(data), "T0778", "standard")
     store = RunnerCheckpointStore(data_root=str(data), project_root=str(repo), project_id="demo")
     store.save_checkpoint(RunnerCheckpoint(
         task_id="T0778", project_id="demo", state=RunnerState.PENDING_USER_ACCEPTANCE.value,

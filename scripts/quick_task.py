@@ -19,7 +19,7 @@ import argparse
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
 
-from transition_task import transition_task_pipeline, ROLE_NAME_MAP, normalize_role_name
+from transition_task import transition_task_pipeline, normalize_role_name
 
 
 def main():
@@ -38,6 +38,12 @@ def main():
     p_create.add_argument("--type", default="A", help="任务类型 (A-G)")
     p_create.add_argument("--force", action="store_true", help="重复任务校验命中时强制创建")
     p_create.add_argument("--no-dup-check", action="store_true", help="跳过重复任务校验")
+    p_create.add_argument(
+        "--execution-mode",
+        default=None,
+        choices=["standard", "lite", "docs-short", "legacy-single"],
+        help="领取前登记执行契约",
+    )
 
     p_complete = sub.add_parser("complete", help="推进任务到目标状态")
     p_complete.add_argument("--config", default=None, help="配置文件路径")
@@ -56,6 +62,7 @@ def main():
 
     if args.command == "create":
         assignee = normalize_role_name(args.assignee or args.role)
+        created = {}
         ok = transition_task_pipeline(
             config_path=args.config,
             current_role=args.role,
@@ -69,7 +76,16 @@ def main():
             create_only=True,
             force=args.force,
             no_dup_check=args.no_dup_check,
+            created_state=created,
         )
+        if ok and args.execution_mode:
+            import paths
+            from _lib.core.workflow_policy import record_execution_mode
+            record_execution_mode(
+                paths.resolve_data_root(),
+                str(created.get("task_id") or ""),
+                args.execution_mode,
+            )
     else:
         ok = transition_task_pipeline(
             config_path=args.config,

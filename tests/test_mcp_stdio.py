@@ -227,6 +227,23 @@ class StdioSession:
         return started
 
     def call(self, name: str, arguments: dict) -> dict:
+        if name == "transition_task":
+            project_id = str(arguments.get("project_id") or "alpha")
+            task_id = str(arguments.get("task_id") or "")
+            policy = self.tmp / MARKER / project_id / "workflow_policies" / f"{task_id}.json"
+            if task_id and not policy.exists():
+                policy.parent.mkdir(parents=True, exist_ok=True)
+                policy.write_text(
+                    json.dumps(
+                        {
+                            "task_id": task_id,
+                            "execution_mode": "legacy-single",
+                            "profile_id": "legacy-single",
+                        },
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
         message = self.request("tools/call", {"name": name, "arguments": arguments})
         assert "error" not in message, message
         result = message["result"]

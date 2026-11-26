@@ -18,7 +18,9 @@ except ImportError:  # python path/to/validate_transition.py
 PROFILE_STANDARD = "standard"
 PROFILE_LITE = "lite"
 PROFILE_DOCS = "docs-short"
+EXECUTION_MODE_LEGACY = "legacy-single"
 SUPPORTED_PROFILES = (PROFILE_STANDARD, PROFILE_LITE, PROFILE_DOCS)
+EXECUTION_MODES = SUPPORTED_PROFILES + (EXECUTION_MODE_LEGACY,)
 
 RISK_PATTERNS = (
     ("auth", re.compile(
@@ -451,6 +453,7 @@ def freeze_policy(decision: PolicyDecision, task_id: str) -> Dict[str, Any]:
     payload = decision.to_dict()
     payload["task_id"] = task_id
     payload["gate_text"] = gates_text(decision.profile_id)
+    payload["execution_mode"] = decision.profile_id
     return payload
 
 
@@ -511,6 +514,47 @@ def save_policy_file(data_root: str, policy: Mapping[str, Any]) -> str:
     with open(destination, "w", encoding="utf-8") as handle:
         json.dump(policy, handle, ensure_ascii=False, indent=2)
     return destination
+
+
+def execution_mode_of(policy: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """已登记契约。只认 execution_mode，其次认仍在支持列表里的 profile_id。"""
+    if not isinstance(policy, Mapping):
+        return None
+    mode = policy.get("execution_mode")
+    if mode in EXECUTION_MODES:
+        return str(mode)
+    profile = policy.get("profile_id")
+    if profile in EXECUTION_MODES:
+        return str(profile)
+    return None
+
+
+def record_execution_mode(data_root: str, task_id: str, mode: str) -> Dict[str, Any]:
+    """领取前写入执行模式。同一任务卡不得静默换成另一种契约。"""
+    if mode not in EXECUTION_MODES:
+        raise PolicyError("未知执行模式，只能是 standard、lite、docs-short 或 legacy-single")
+    existing = None
+    path = policy_path(data_root, task_id)
+    if os.path.isfile(path):
+        try:
+            existing = load_policy_file(data_root, task_id)
+        except json.JSONDecodeError as exc:
+            raise PolicyError(
+                "策略文件损坏，保留原状态。恢复方式：修复该任务的 workflow_policies JSON，"
+                "确认内容后再显式选定契约。不得静默降级。"
+            ) from exc
+    current = execution_mode_of(existing)
+    if current and current != mode:
+        raise PolicyError(f"任务已登记执行模式 {current}，不能改成 {mode}")
+    payload = dict(existing or {})
+    payload["task_id"] = task_id
+    payload["execution_mode"] = mode
+    if mode in SUPPORTED_PROFILES:
+        payload.setdefault("profile_id", mode)
+    elif "profile_id" not in payload:
+        payload["profile_id"] = mode
+    save_policy_file(data_root, payload)
+    return payload
 
 
 def load_policy_file(data_root: str, task_id: str) -> Optional[Dict[str, Any]]:

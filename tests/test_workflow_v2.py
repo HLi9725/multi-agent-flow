@@ -31,11 +31,39 @@ def env(tmp_path):
     return {"board": board, "cfg": cfg, "tmp": tmp_path}
 
 
+def _write_legacy_contract(root, task_id):
+    destination = os.path.join(str(root), "workflow_policies", f"{task_id}.json")
+    if os.path.exists(destination):
+        return
+    os.makedirs(os.path.dirname(destination), exist_ok=True)
+    with open(destination, "w", encoding="utf-8") as handle:
+        json.dump(
+            {"task_id": task_id, "execution_mode": "legacy-single", "profile_id": "legacy-single"},
+            handle,
+            ensure_ascii=False,
+        )
+
+
+def _keep_explicit_legacy_contract(env, script, rest):
+    """旧单角色用例显式登记 legacy-single，避免被未标记任务的推进门禁拦住。"""
+    if script not in ("transition_task.py", "quick_task.py", "auto_task.py"):
+        return
+    if "--simulate" in rest:
+        return
+    root = env.get("tmp") or env["board"].parent
+    if script == "auto_task.py":
+        _write_legacy_contract(root, "SIM")
+    if "--task-id" not in rest:
+        return
+    _write_legacy_contract(root, rest[rest.index("--task-id") + 1])
+
+
 def run(env, *args, expect=0):
     """运行 scripts 下脚本，断言退出码。返回 CompletedProcess。
     quick_task 子命令先行，--config 置于子命令之后；其余脚本 --config 紧跟脚本名。"""
     script = args[0]
     rest = list(args[1:])
+    _keep_explicit_legacy_contract(env, script, rest)
     if script == "quick_task.py":
         cmd = [sys.executable, os.path.join(SCRIPTS, script), rest[0], "--config", str(env["cfg"]), *rest[1:]]
     else:
@@ -353,7 +381,7 @@ class TestGateAndQuick:
 
     def test_auto_chain_lock_released(self, env):
         run(env, "auto_task.py", "--task-name", "锁测试甲", "--role", "DEV", "--type", "A")
-        r = run(env, "auto_task.py", "--task-name", "锁测试乙", "--role", "DEV", "--type", "A")  # 顺序执行锁正常释放
+        run(env, "auto_task.py", "--task-name", "锁测试乙", "--role", "DEV", "--type", "A")  # 顺序执行锁正常释放
         assert status_of(env, "T0002") is None
 
     def test_no_direct_complete_for_a(self, env):

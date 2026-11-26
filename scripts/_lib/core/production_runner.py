@@ -1282,6 +1282,18 @@ def _snapshot_mismatches(snapshot: Mapping[str, Any], spec: TaskExecutionSpec) -
     return mismatches
 
 
+def builder_dispatch_baseline_problem(head: str, baseline: str, candidate: Optional[str]) -> Optional[str]:
+    """首次派发 Builder 时，工作区必须停在冻结基线，不能吃进主对话已经写好的提交。"""
+    if candidate:
+        return None
+    if head != baseline:
+        return (
+            "派发 Builder 前工作区 HEAD 与冻结基线不一致，拒绝接纳主对话已经写好的提交。"
+            "请回到基线后重新派发，只接受本次受控派发产生的变更。"
+        )
+    return None
+
+
 def effective_controlled_commands(configured, baseline: str, candidate: str, fallback: str = "") -> Tuple[str, ...]:
     """契约里的受控命令，再加上 Runner 固定追加的差异检查。"""
     if configured:
@@ -2742,6 +2754,29 @@ class ProductionRunner:
         checkpoint, spec, policy_block = bind_workflow_policy(self, spec, checkpoint, worktree_dir)
         if policy_block is not None:
             return policy_block
+        registered_mode = ""
+        if isinstance(checkpoint.execution_options, Mapping):
+            registered = checkpoint.execution_options.get("workflow_policy") or {}
+            if isinstance(registered, Mapping):
+                registered_mode = str(registered.get("execution_mode") or registered.get("profile_id") or "")
+        if registered_mode == "standard" and spec.workspace_mode != "branch":
+            pause_message = (
+                "当前没有使用隔离 worktree，不满足不可变候选绑定，不能按 Standard 自动准出。"
+                "请改用隔离 worktree 或临时隔离分支；用户主工作区与主分支不会被自动提交。"
+            )
+            checkpoint = replace(
+                checkpoint,
+                state=RunnerState.NEEDS_USER_INPUT.value,
+                last_error=pause_message,
+                updated_at=time.time(),
+            )
+            self.checkpoint_store.save_checkpoint(checkpoint)
+            return RunnerResult(
+                False,
+                RunnerState.NEEDS_USER_INPUT.value,
+                task_id,
+                message=pause_message,
+            )
         orchestrator.workflow_policy = (
             dict(spec.workflow_policy_payload) if spec.workflow_policy_payload else None
         )
@@ -3159,6 +3194,27 @@ class ProductionRunner:
 
                 empty_completion_retries = 0
                 builder_pre_head = self._get_git_commit(worktree_dir)
+                baseline_problem = builder_dispatch_baseline_problem(
+                    builder_pre_head, spec.baseline_commit, candidate_commit,
+                )
+                if baseline_problem:
+                    pause_message = baseline_problem
+                    checkpoint = replace(
+                        checkpoint,
+                        state=RunnerState.NEEDS_USER_INPUT.value,
+                        current_role="BUILDER",
+                        last_error=pause_message,
+                        updated_at=time.time(),
+                    )
+                    self.checkpoint_store.save_checkpoint(checkpoint)
+                    return RunnerResult(
+                        False,
+                        RunnerState.NEEDS_USER_INPUT.value,
+                        task_id,
+                        candidate_commit=candidate_commit,
+                        message=pause_message,
+                        diagnostics={"failure_kind": "BASELINE_DRIFT_BEFORE_BUILDER"},
+                    )
                 builder_pre_status = _builder_candidate_status(worktree_dir)
                 builder_pre_fingerprint = workspace_fingerprint(worktree_dir)
 

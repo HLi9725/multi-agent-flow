@@ -664,6 +664,18 @@ def test_production_runner_full_pass_pipeline(
         max_total_attempts=0 if recover_budget else 6,
     )
 
+    exclude = repo_dir / ".git" / "info" / "exclude"
+    exclude.write_text(exclude.read_text(encoding="utf-8") + "\nworkflow_policies/\n", encoding="utf-8")
+    policy_dir = repo_dir / "workflow_policies"
+    policy_dir.mkdir(exist_ok=True)
+    (policy_dir / "T0088.json").write_text(
+        json.dumps(
+            {"task_id": "T0088", "execution_mode": "legacy-single", "profile_id": "legacy-single"},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
     result = runner.start(spec)
 
     if empty_builder_completions == 2:

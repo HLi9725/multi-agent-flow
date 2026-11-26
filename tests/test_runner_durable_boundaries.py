@@ -1,4 +1,5 @@
 import json
+import os
 import threading
 from dataclasses import replace
 
@@ -165,9 +166,18 @@ def test_status_only_exposes_active_approval_reason_in_approval_state(tmp_path):
 
 
 @pytest.mark.parametrize('source,target', [('进行中','审查中'),('审查中','测试中'),('测试中','已完成'),('已完成','已验收')])
-def test_managed_transition_requires_proof_but_standalone_is_unchanged(tmp_path, source, target):
+def test_managed_transition_requires_proof_and_explicit_legacy(tmp_path, source, target):
     store = make_store(tmp_path)
+    with pytest.raises(Exception, match='执行契约'):
+        validate_managed_transition(store.data_root, 'T0770', source, target)
+    from scripts._lib.core.workflow_policy import record_execution_mode
+    record_execution_mode(store.data_root, 'T0770', 'legacy-single')
     validate_managed_transition(store.data_root, 'T0770', source, target)
+    policy_file = os.path.join(store.data_root, 'workflow_policies', 'T0770.json')
+    os.remove(policy_file)
+    record_execution_mode(store.data_root, 'T0770', 'standard')
+    with pytest.raises(Exception, match='检查点'):
+        validate_managed_transition(store.data_root, 'T0770', source, target)
     store.save_checkpoint(make_checkpoint())
     with pytest.raises(Exception, match='persisted transition evidence'):
         validate_managed_transition(store.data_root, 'T0770', source, target)

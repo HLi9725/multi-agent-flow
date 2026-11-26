@@ -30,7 +30,7 @@ def record_audit_event(*args, **kwargs):
 
 
 from _lib.core.file_lock import acquire_lock, release_lock, remove_lock_file_if_free, LockBusyError
-from enums import TaskStatus, TaskType, RoleEnum, normalize_role, ROLE_NORMALIZE_MAP
+from enums import normalize_role, ROLE_NORMALIZE_MAP
 import paths
 
 # 容错型日志格式化类，防 traceback 泄漏
@@ -263,7 +263,6 @@ def _transition_task_pipeline_impl(
         try:
             adapter = get_board_adapter(config_path)
             adapter_get = getattr(adapter, "get_record_readonly", adapter.get_record) if dry_run else adapter.get_record
-            adapter_list = getattr(adapter, "list_records_readonly", adapter.list_records) if dry_run else adapter.list_records
             # config_path 为 None（未传 --config）时用 factory 同一解析链定位
             effective_config = config_path or paths.resolve_runtime_config()
             with open(effective_config, "r", encoding="utf-8") as cfg_f:
@@ -398,8 +397,9 @@ def _transition_task_pipeline_impl(
 
         try:
             from _lib.core.runner_transition_gate import validate_managed_transition
-            validate_managed_transition(paths.resolve_data_root(), task_id, from_status,
-                                        to_status, runner_evidence_id)
+            if not dry_run:
+                validate_managed_transition(paths.resolve_data_root(), task_id, from_status,
+                                            to_status, runner_evidence_id)
         except Exception as exc:
             logger.error('Runner evidence gate rejected transition: %s', exc, extra=extra_log)
             return False
@@ -450,7 +450,6 @@ def _transition_task_pipeline_impl(
 
         # 6. 动态读取 Key 映射
         status_key = field_mapping.get("status", "status")
-        assignee_key = field_mapping.get("assignee", "assignee")
         end_time_key = field_mapping.get("end_time", "end_time")
 
         # 7. dry-run 模式：不落库，仅提示正式执行时的行为（门控已通过）
@@ -481,7 +480,6 @@ def _transition_task_pipeline_impl(
                     record_audit_event(resolved_task_id, current_role, from_status, to_status, norm_assignee, False, f"重复任务校验拦截: {len(dup_hits)} 条候选", delegated_by=delegated_by, delegation_reason=delegation_reason)
                     return False
 
-            now_str = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
             initial_status = "待开始"  # 所有任务卡必须经历【待开始】
             effective_owner = normalize_role_name(owner) if owner else norm_assignee
             create_fields = {
@@ -501,7 +499,7 @@ def _transition_task_pipeline_impl(
             }
             created_id = adapter.create_record(create_fields)
             if not created_id:
-                logger.error(f"[FAILED]  任务自动创建失败（编号冲突或写入失败），硬阻断流转！", extra=extra_log)
+                logger.error("[FAILED]  任务自动创建失败（编号冲突或写入失败），硬阻断流转！", extra=extra_log)
                 record_audit_event(resolved_task_id, current_role, from_status, to_status, norm_assignee, False, "任务自动创建失败", delegated_by=delegated_by, delegation_reason=delegation_reason)
                 return False
             if not task_id:
@@ -531,11 +529,16 @@ def _transition_task_pipeline_impl(
             update_fields["status"] = to_status
         if owner:
             update_fields[owner_key] = normalize_role_name(owner)
-        if end_time: update_fields[end_time_key] = end_time
-        if stage: update_fields[field_mapping.get("stage", "stage")] = stage
-        if wp: update_fields[field_mapping.get("workpackage", "workpackage")] = wp
-        if wbs: update_fields[field_mapping.get("wbs_id", "wbs_id")] = wbs
-        if task_name: update_fields[field_mapping.get("task_name", "task_name")] = task_name
+        if end_time:
+            update_fields[end_time_key] = end_time
+        if stage:
+            update_fields[field_mapping.get("stage", "stage")] = stage
+        if wp:
+            update_fields[field_mapping.get("workpackage", "workpackage")] = wp
+        if wbs:
+            update_fields[field_mapping.get("wbs_id", "wbs_id")] = wbs
+        if task_name:
+            update_fields[field_mapping.get("task_name", "task_name")] = task_name
         # 领取开工与终态开工时间兜底：
         # 1) 首次从【待开始】推进到【进行中】时，动态落盘当前真实开工时间戳
         # 2) 直推终态（已完成/已验收）且尚无 start_date 时，自动补填当前时间

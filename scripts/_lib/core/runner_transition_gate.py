@@ -11,6 +11,25 @@ from .evidence_store import EvidenceStore
 from .runner_schema import RunnerCheckpoint
 
 
+def _reject_previous_receipt(checkpoint, record, role):
+    """本轮派发标识不一致时，禁止复用上一轮回执。"""
+    invocation = {
+        "BUILDER": checkpoint.builder_invocation_id,
+        "REVIEWER": checkpoint.reviewer_invocation_id,
+        "QA": checkpoint.qa_invocation_id,
+    }.get(role)
+    if invocation and record.metadata.host_invocation_id != invocation:
+        raise EvidenceGateError("证据不是本轮角色派发的回执，禁止复用上一轮。")
+    current_round = ""
+    if isinstance(checkpoint.execution_options, dict) or checkpoint.execution_options:
+        current_round = str((checkpoint.execution_options or {}).get("dispatch_round") or "")
+    recorded_round = str((record.metadata.extra or {}).get("dispatch_round") or "")
+    if current_round and recorded_round and current_round != recorded_round:
+        raise EvidenceGateError("证据绑定的派发轮次与当前轮次不一致，禁止复用上一轮。")
+    if record.metadata.project_id != checkpoint.project_id or record.metadata.task_id != checkpoint.task_id:
+        raise EvidenceGateError("证据未绑定当前项目或任务。")
+
+
 def replay_record(store, record, checkpoint, role, source, target, *, commands=None):
     meta = record.metadata
     snapshot = checkpoint.execution_spec_snapshot
@@ -44,6 +63,44 @@ def replay_record(store, record, checkpoint, role, source, target, *, commands=N
     ))
 
 
+def _policy_api():
+    try:
+        from .workflow_policy import execution_mode_of, load_policy_file
+    except ImportError:
+        from workflow_policy import execution_mode_of, load_policy_file
+    return execution_mode_of, load_policy_file
+
+
+def _load_registered_policy(data_root, task_id):
+    execution_mode_of, load_policy_file = _policy_api()
+    try:
+        policy = load_policy_file(data_root, task_id) or {}
+    except json.JSONDecodeError as exc:
+        raise EvidenceGateError(
+            "策略文件损坏，保留原状态。恢复方式：修复 workflow_policies 中该任务的 JSON 后重试。"
+            "不得静默降级或放行。"
+        ) from exc
+    except Exception as exc:
+        if type(exc).__name__ == "PolicyError":
+            raise EvidenceGateError(
+                str(exc) + " 保留原状态。恢复方式：按提示修正策略文件后再流转。"
+            ) from exc
+        raise
+    return policy, execution_mode_of(policy)
+
+
+def _load_checkpoint(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+        return RunnerCheckpoint.from_dict(payload)
+    except Exception as exc:
+        raise EvidenceGateError(
+            "Runner 检查点损坏或无法读取，保留原状态。恢复方式：用 Runner resume 迁移检查点，"
+            "或从备份恢复该 json。不得静默放行。"
+        ) from exc
+
+
 def validate_managed_transition(data_root, task_id, source, target, evidence_id=None):
     protected = {
         ('进行中', '审查中'): ('BUILDER', 'BUILDING', 'REVIEWING'),
@@ -51,21 +108,50 @@ def validate_managed_transition(data_root, task_id, source, target, evidence_id=
         ('测试中', '已完成'): ('QA', 'TESTING', 'PENDING_USER_ACCEPTANCE'),
         ('已完成', '已验收'): ('PM', 'PENDING_USER_ACCEPTANCE', 'ACCEPTED'),
     }
+    if not task_id:
+        return
+    policy, mode = _load_registered_policy(data_root, task_id)
     matches = glob.glob(os.path.join(data_root, 'runner_checkpoints', '*', task_id + '.json'))
     if not matches:
-        try:
-            from .workflow_policy import load_policy_file
-        except ImportError:
-            from workflow_policy import load_policy_file
-        policy = load_policy_file(data_root, task_id) or {}
-        if policy.get('profile_id') in ('lite', 'docs-short') and (source, target) == ('进行中', '已完成'):
-            raise EvidenceGateError('轻量完成缺少已绑定的 Runner 证据，不能放行。')
-        return  # Existing non-Runner single-role workflows keep their contract.
+        if mode is None:
+            raise EvidenceGateError(
+                "历史任务未登记执行契约，保留原状态。只读查阅不受影响。"
+                "继续流转前必须显式选定并记录 standard、lite、docs-short 或 legacy-single。"
+            )
+        if mode == "legacy-single":
+            return
+        if mode in ("lite", "docs-short") and (source, target) == ("进行中", "已完成"):
+            raise EvidenceGateError("轻量完成缺少已绑定的 Runner 证据，不能放行。")
+        proving = (source, target) in protected or (source, target) == ("进行中", "已完成")
+        if mode == "standard" and proving:
+            raise EvidenceGateError(
+                "已登记 standard，但缺少 Runner 检查点，保留原状态。"
+                "恢复方式：用 Runner resume 重建检查点；不得静默降级为 lite 或放行。"
+                "若确需旧单角色契约，必须显式改记 legacy-single。"
+            )
+        if not proving:
+            return
+        raise EvidenceGateError("已登记执行模式缺少可核验的 Runner 检查点，保留原状态。")
     if len(matches) != 1:
         raise EvidenceGateError('Ambiguous Runner checkpoint; select the correct project data root.')
-    with open(matches[0], encoding='utf-8') as handle:
-        checkpoint = RunnerCheckpoint.from_dict(json.load(handle))
-    policy = dict(checkpoint.execution_options.get('workflow_policy') or {})
+    checkpoint = _load_checkpoint(matches[0])
+    execution_mode_of, _load_policy = _policy_api()
+    checkpoint_policy = dict(checkpoint.execution_options.get('workflow_policy') or {})
+    checkpoint_mode = execution_mode_of(checkpoint_policy)
+    if mode and checkpoint_mode and mode != checkpoint_mode:
+        raise EvidenceGateError(
+            "策略文件与 Runner 检查点的执行模式互相矛盾，保留原状态。"
+            "恢复方式：以已登记的策略文件为准修正检查点，或显式重新选定同一种契约。"
+            "不得静默降级或放行。"
+        )
+    if not policy:
+        policy = checkpoint_policy
+    elif checkpoint_policy and not policy.get("profile_id"):
+        policy = dict(policy)
+        policy.setdefault("profile_id", checkpoint_policy.get("profile_id"))
+    effective = mode or checkpoint_mode
+    if effective == "legacy-single":
+        return
     if (source, target) == ('进行中', '已完成') and policy.get('profile_id') == 'lite':
         if checkpoint.state in ('CANCELLED', 'APPROVAL_REQUIRED', 'FAILED', 'NEEDS_USER_INPUT'):
             raise EvidenceGateError('Runner is paused or cancelled; resume through Runner before advancing.')
@@ -140,5 +226,7 @@ def validate_managed_transition(data_root, task_id, source, target, evidence_id=
         raise EvidenceGateError('Legacy checkpoint needs Runner resume/migration before transition.')
     store = EvidenceStore(os.path.join(root, 'user_data', 'runner_evidence'))
     role, before, after = protected[(source, target)]
-    replay_record(store, store.read(evidence_id), checkpoint, role, before, after,
+    record = store.read(evidence_id)
+    _reject_previous_receipt(checkpoint, record, role)
+    replay_record(store, record, checkpoint, role, before, after,
                   commands=checkpoint.execution_options.get('test_commands') or ('python -m pytest -q',))
