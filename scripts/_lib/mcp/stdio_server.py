@@ -11,11 +11,10 @@ from typing import Any, BinaryIO, Dict, Mapping
 
 from scripts.enums import TaskStatus
 
-from .auth import resolve_request_principal
+from .auth import resolve_request_principal, scopes_for
 from .errors import McpError, error
 from .protocol import (
     FRAME_CONTENT_LENGTH,
-    FRAME_NEWLINE,
     FrameError,
     MCP_PROTOCOL_VERSION,
     encode_framed,
@@ -56,7 +55,10 @@ def serve(stdin: BinaryIO, stdout: BinaryIO, context: Mapping[str, Any]) -> None
 
 def dispatch_rpc(message: Mapping[str, Any], session: RpcSession, context: Mapping[str, Any]) -> list:
     if message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
-        return [_rpc_error(_request_id(message), error("VALIDATION", details={"reason": "FRAME"}))]
+        request_id = _request_id(message)
+        if request_id is _BAD_ID:
+            request_id = None
+        return [_rpc_error(request_id, error("VALIDATION", details={"reason": "FRAME"}))]
     method = message["method"]
     if "id" not in message:
         if method == "notifications/initialized" and session.announced and not session.failed:
@@ -118,8 +120,8 @@ def _visible_tools(context: Mapping[str, Any]) -> list:
     if principal.disabled:
         raise error("REVOKED")
     scopes = set()
-    for granted in principal.grants.values():
-        scopes.update(granted)
+    for project_id in principal.grants:
+        scopes.update(scopes_for(principal, project_id))
     return tool_specs(TaskStatus.all_values(), scopes)
 
 

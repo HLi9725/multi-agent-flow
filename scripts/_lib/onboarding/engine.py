@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import getpass
 import hashlib
 import json
 import os
@@ -15,6 +14,7 @@ import sys
 import tempfile
 
 from scripts._lib.mcp.registry import RegistryError, load_registry
+from ..core.os_identity import current_os_user
 
 from .clients import (
     canonical_entry,
@@ -91,7 +91,7 @@ def setup(args: argparse.Namespace, write: bool) -> dict:
     clients = _clients(args.clients)
     _preflight_paths(layout, clients)
     python = probe_python(args.python or sys.executable)
-    os_user = getpass.getuser().strip()
+    os_user = current_os_user().strip()
     revision = code_version(layout.skill_root)
     document = registry_document(layout, os_user, revision)
     registry_text = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
@@ -721,7 +721,8 @@ def _rewrite_exports_for_absolute(
     def invocation(script):
         if os.name == "nt":
             # PowerShell's call operator is required for a quoted executable.
-            quote = lambda value: "'" + value.replace("'", "''") + "'"
+            def quote(value):
+                return "'" + value.replace("'", "''") + "'"
             bind = "$env:YY_FLOW_PROJECT_ROOT=" + quote(data_root.replace("\\", "/")) + "; " if data_root else ""
             return bind + "& " + quote(python) + " " + quote(script)
         bind = "YY_FLOW_PROJECT_ROOT=" + shlex.quote(data_root) + " " if data_root else ""

@@ -9,7 +9,7 @@ import sys
 import os
 import re
 import json
-import time
+import logging
 import atexit
 import hashlib
 import tempfile
@@ -17,9 +17,11 @@ import argparse
 import socket
 import urllib.request
 from datetime import datetime
-from urllib.parse import urlparse, parse_qs, unquote
+from urllib.parse import urlparse, parse_qs
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 from typing import Any, Optional
+
+logger = logging.getLogger("yy-flow.kanban")
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 SKILL_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, ".."))
@@ -494,12 +496,9 @@ class KanbanHTTPRequestHandler(SimpleHTTPRequestHandler):
     def end_headers(self):
         # 统一追加跨域与防强缓存响应头（仅对本地回环源或无 Origin 场景响应 CORS）
         origin = self.headers.get("Origin", "")
-        if origin:
-            if origin == "null" or re.match(r"^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$", origin):
-                self.send_header("Access-Control-Allow-Origin", origin)
-                self.send_header("Access-Control-Allow-Credentials", "true")
-        else:
-            self.send_header("Access-Control-Allow-Origin", "*")
+        if origin and origin != "null" and re.match(r"^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$", origin):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Access-Control-Allow-Credentials", "true")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, If-Match, X-Board-Version")
         self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
@@ -510,7 +509,9 @@ class KanbanHTTPRequestHandler(SimpleHTTPRequestHandler):
     def _is_untrusted_origin(self) -> bool:
         """校验 Origin，防止外部非本地网页发起跨站请求伪造 (CSRF) 篡改看板数据"""
         origin = self.headers.get("Origin", "")
-        if not origin or origin == "null":
+        if origin == "null":
+            return True
+        if not origin:
             return False
         return not bool(re.match(r"^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$", origin))
 
@@ -539,6 +540,8 @@ class KanbanHTTPRequestHandler(SimpleHTTPRequestHandler):
         content_length = int(self.headers.get("Content-Length", 0))
         if content_length <= 0:
             return None
+        if content_length > 2 * 1024 * 1024:
+            raise ValueError("request body exceeds 2MB")
         raw_body = self.rfile.read(content_length).decode("utf-8")
         return json.loads(raw_body)
 

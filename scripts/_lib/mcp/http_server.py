@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import socket
 import secrets
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -79,6 +80,8 @@ class _Server(ThreadingHTTPServer):
         self.mcp_context = dict(context)
         self.sessions: Dict[str, Dict[str, Any]] = {}
         self.session_lock = threading.Lock()
+        if ":" in str(address[0]):
+            self.address_family = socket.AF_INET6
         super().__init__(address, _Handler)
 
 
@@ -314,21 +317,18 @@ class _Handler(BaseHTTPRequestHandler):
     def _send_payload(self, status: int, payload: Mapping[str, Any], secrets_for_response: list, headers: Mapping[str, str] | None = None) -> None:
         cleaned = scrub_literals(dict(payload), secrets_for_response)
         raw = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        text = raw.decode("utf-8")
-        for secret in secrets_for_response:
-            if isinstance(secret, str) and len(secret) >= 4 and secret in text:
-                text = text.replace(secret, "***MASKED***")
-        self._send_bytes(status, "application/json", text.encode("utf-8"), headers or {}, [])
+        self._send_bytes(status, "application/json", raw, headers or {}, [])
 
     def _send_bytes(self, status: int, content_type: str, body: bytes, headers: Mapping[str, str], secrets_for_response: list) -> None:
-        text = body.decode("utf-8", errors="ignore")
-        for secret in secrets_for_response:
-            if isinstance(secret, str) and len(secret) >= 4 and secret in text:
-                text = text.replace(secret, "***MASKED***")
-        raw = text.encode("utf-8")
+        del secrets_for_response
+        raw = body
+        if 400 <= int(status) < 500:
+            self.close_connection = True
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(raw)))
+        if 400 <= int(status) < 500:
+            self.send_header("Connection", "close")
         self.send_header("Cache-Control", "no-store")
         for name, value in headers.items():
             self.send_header(name, value)
@@ -336,8 +336,12 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _send_empty(self, status: int) -> None:
+        if 400 <= int(status) < 500:
+            self.close_connection = True
         self.send_response(status)
         self.send_header("Content-Length", "0")
+        if 400 <= int(status) < 500:
+            self.send_header("Connection", "close")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
 

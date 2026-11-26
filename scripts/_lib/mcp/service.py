@@ -663,7 +663,7 @@ def _dispatch_write(
         tool=name,
         key=cleaned["idempotency_key"],
         digest=digest,
-        target=_intent_target(name, cleaned, project),
+        target=_intent_target(name, cleaned, project, principal.principal_id),
         fact=lambda record: _fact_reached(project, name, record),
     )
     if decision["action"] == "replay":
@@ -797,6 +797,19 @@ def _test_hold(context: Mapping[str, Any]) -> None:
     time.sleep(min(seconds, 5.0))
 
 
+_PRINT_LOCK = __import__("threading").Lock()
+
+
+def _capture_stdout(action):
+    import contextlib
+    import io
+
+    with _PRINT_LOCK:
+        sink = io.StringIO()
+        with contextlib.redirect_stdout(sink):
+            return action(), sink.getvalue()
+
+
 def _execute_write(
     name: str,
     cleaned: Mapping[str, Any],
@@ -808,6 +821,7 @@ def _execute_write(
     digest: str,
     bound: Mapping[str, Any],
 ) -> Dict[str, Any]:
+    _require_offline(project)
     if name == "create_task":
         return _create_task(cleaned, project, principal, scopes, ledger, digest, bound)
     if name == "submit_evidence":
@@ -830,9 +844,6 @@ def _create_task(
     digest: str,
     bound: Mapping[str, Any],
 ) -> Dict[str, Any]:
-    import contextlib
-    import io
-
     from scripts.transition_task import normalize_role_name, transition_task_pipeline
 
     role = principal.role
@@ -844,24 +855,21 @@ def _create_task(
     created: Dict[str, Any] = {}
 
     def run() -> tuple:
-        sink = io.StringIO()
-        with contextlib.redirect_stdout(sink):
-            ok = transition_task_pipeline(
-                config_path=project.board_config or None,
-                current_role=role,
-                assignee=assignee,
-                task_name=str(cleaned["name"]),
-                task_type=str(cleaned["type"]),
-                stage=cleaned.get("stage"),
-                wp=cleaned.get("wp"),
-                wbs=cleaned.get("wbs"),
-                owner=cleaned.get("owner"),
-                task_id=str(bound.get("task_id") or ""),
-                create_only=True,
-                force=bool(cleaned.get("force_duplicate")) and "admin" in scopes,
-                created_state=created,
-            )
-        return ok, sink.getvalue()
+        return _capture_stdout(lambda: transition_task_pipeline(
+            config_path=project.board_config or None,
+            current_role=role,
+            assignee=assignee,
+            task_name=str(cleaned["name"]),
+            task_type=str(cleaned["type"]),
+            stage=cleaned.get("stage"),
+            wp=cleaned.get("wp"),
+            wbs=cleaned.get("wbs"),
+            owner=cleaned.get("owner"),
+            task_id=str(bound.get("task_id") or ""),
+            create_only=True,
+            force=bool(cleaned.get("force_duplicate")) and "admin" in scopes,
+            created_state=created,
+        ))
 
     ok, captured = _call_in_project(project, run)
     if not ok:
@@ -897,9 +905,6 @@ def _create_task(
 
 
 def _transition_task(cleaned: Mapping[str, Any], project: ProjectRecord, principal: auth.AuthContext) -> Dict[str, Any]:
-    import contextlib
-    import io
-
     from scripts.transition_task import transition_task_pipeline
 
     if cleaned.get("to_status") == "已验收":
@@ -907,23 +912,20 @@ def _transition_task(cleaned: Mapping[str, Any], project: ProjectRecord, princip
     version_state: Dict[str, Any] = {}
 
     def run() -> tuple:
-        sink = io.StringIO()
-        with contextlib.redirect_stdout(sink):
-            ok = transition_task_pipeline(
-                config_path=project.board_config or None,
-                task_id=str(cleaned["task_id"]),
-                current_role=principal.role,
-                from_status=str(cleaned["from_status"]),
-                to_status=str(cleaned["to_status"]),
-                assignee=str(cleaned["assignee"]),
-                task_type=_stored_task_type(project, str(cleaned["task_id"]), str(cleaned["task_type"])),
-                end_time=cleaned.get("end_time"),
-                remarks=cleaned.get("remarks"),
-                runner_evidence_id=cleaned.get("evidence_id"),
-                expected_card_version=str(cleaned["expected_version"]),
-                version_state=version_state,
-            )
-        return ok, sink.getvalue()
+        return _capture_stdout(lambda: transition_task_pipeline(
+            config_path=project.board_config or None,
+            task_id=str(cleaned["task_id"]),
+            current_role=principal.role,
+            from_status=str(cleaned["from_status"]),
+            to_status=str(cleaned["to_status"]),
+            assignee=str(cleaned["assignee"]),
+            task_type=_stored_task_type(project, str(cleaned["task_id"]), str(cleaned["task_type"])),
+            end_time=cleaned.get("end_time"),
+            remarks=cleaned.get("remarks"),
+            runner_evidence_id=cleaned.get("evidence_id"),
+            expected_card_version=str(cleaned["expected_version"]),
+            version_state=version_state,
+        ))
 
     ok, captured = _call_in_project(project, run)
     if version_state.get("conflict"):
@@ -1009,11 +1011,12 @@ def _server_confirmation_id(project: ProjectRecord, task_id: str) -> str:
     return ""
 
 
-def _evidence_identity(project: ProjectRecord, task_id: str, idempotency_key: str) -> str:
-    return hashlib.sha256(f"{project.project_id}|{task_id}|{idempotency_key}".encode("utf-8")).hexdigest()[:32]
+def _evidence_identity(project: ProjectRecord, task_id: str, idempotency_key: str, principal_id: str = "") -> str:
+    material = f"{project.project_id}|{principal_id}|{task_id}|{idempotency_key}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
 
 
-def _intent_target(name: str, cleaned: Mapping[str, Any], project: ProjectRecord) -> Dict[str, Any]:
+def _intent_target(name: str, cleaned: Mapping[str, Any], project: ProjectRecord, principal_id: str = "") -> Dict[str, Any]:
     if name == "create_task":
         return {"status": "待开始", "assignee": str(cleaned.get("assignee") or ""), "name": str(cleaned.get("name") or "")}
     if name == "transition_task":
@@ -1030,7 +1033,7 @@ def _intent_target(name: str, cleaned: Mapping[str, Any], project: ProjectRecord
             "action": "accept",
         }
     if name == "submit_evidence":
-        return {"evidence_id": _evidence_identity(project, str(cleaned.get("task_id") or ""), str(cleaned.get("idempotency_key") or ""))}
+        return {"evidence_id": _evidence_identity(project, str(cleaned.get("task_id") or ""), str(cleaned.get("idempotency_key") or ""), principal_id)}
     if name == "soft_delete":
         return {"task_id": str(cleaned.get("task_id") or ""), "is_deleted": True}
     if name == "restore":
@@ -1072,7 +1075,9 @@ def _submit_evidence(
     if not isinstance(metadata, dict):
         raise error("VALIDATION", details={"reason": "BAD_TYPE", "field": "metadata"})
     _reject_invocation_token(metadata)
-    evidence_id = _evidence_identity(project, str(cleaned["task_id"]), str(cleaned["idempotency_key"]))
+    evidence_id = _evidence_identity(
+        project, str(cleaned["task_id"]), str(cleaned["idempotency_key"]), principal.principal_id,
+    )
     confirmed = bool(context.get("acceptance_confirmed"))
     user_confirmation = str(cleaned["evidence_type"]) == "user_confirmation"
     extra = {}

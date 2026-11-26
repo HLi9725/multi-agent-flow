@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 from typing import Dict, List
 
@@ -14,11 +15,25 @@ class BackupError(Exception):
     """失败消息不得包含路径、令牌或密钥。"""
 
 
+_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _safe_project_id(value: object) -> str:
+    if not isinstance(value, str) or _PROJECT_ID_RE.fullmatch(value) is None:
+        raise BackupError("备份内容不完整")
+    if "/" in value or "\\" in value or value in {".", ".."}:
+        raise BackupError("备份内容不完整")
+    return value
+
+
 def backup_tree(registry: Registry, dest: str) -> None:
     target = os.path.realpath(dest)
     source = os.path.dirname(registry.path)
     if _overlaps(source, target):
         raise BackupError("备份目录与数据目录重叠")
+    for project in registry.projects.values():
+        if _overlaps(project.data_root, target):
+            raise BackupError("备份目录与数据目录重叠")
     if os.path.exists(target) and os.listdir(target):
         raise BackupError("备份目录必须为空")
     os.makedirs(target, exist_ok=True)
@@ -180,8 +195,8 @@ def _rewrite_registry(document: dict, projects: List[object], dest: str) -> dict
     for item in raw_projects:
         if not isinstance(item, dict):
             raise BackupError("备份内容不完整")
-        project_id = item.get("project_id")
-        if not isinstance(project_id, str) or project_id not in by_id:
+        project_id = _safe_project_id(item.get("project_id"))
+        if project_id not in by_id:
             raise BackupError("备份内容不完整")
         root = os.path.join(dest, "projects", project_id)
         item["data_root"] = root

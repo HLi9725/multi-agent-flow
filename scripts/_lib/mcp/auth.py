@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import base64
-import getpass
 import hashlib
 import hmac
 import json
@@ -15,7 +14,7 @@ from dataclasses import dataclass
 from typing import Mapping
 
 from ..core import file_lock
-from .registry import PrincipalRecord, Registry
+from .registry import PrincipalRecord, Registry, RegistryError
 
 CLOCK_SKEW_SECONDS = 60
 TOKEN_TTL_MAX_SECONDS = 12 * 3600
@@ -46,13 +45,10 @@ class AuthAdminError(Exception):
 
 
 def current_os_user() -> str:
-    try:
-        name = getpass.getuser()
-    except Exception:
-        name = ""
-    if isinstance(name, str):
-        return name.strip()
-    return ""
+    from ..core.os_identity import current_os_user as token_user
+
+    name = token_user()
+    return name.strip() if isinstance(name, str) else ""
 
 
 def resolve_stdio_principal(registry: Registry, os_user: str) -> AuthContext | None:
