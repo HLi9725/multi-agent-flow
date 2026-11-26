@@ -10,6 +10,7 @@ import http.client
 import json
 import os
 import socket
+import time
 import urllib.error
 import urllib.request
 from ..core.file_lock import acquire_lock, LockBusyError
@@ -333,14 +334,20 @@ class _Pull:
 
 
 def _pull_pages(project, transport, ledger, report, clock, pause, page_budget: int) -> _Pull:
-    pulled = _Pull(items=list(ledger.get("pending_items", [])))
     cursor = ledger.get("cursor") or None
-    if cursor and "pending_items" not in ledger:
-        # Legacy cursors lack the earlier page content. Rescan from the start,
-        # retaining the old checkpoint until a successful page supersedes it.
-        cursor = None
     if cursor == "":
         cursor = None
+    resumable = bool(cursor) and "pending_items" in ledger and "pending_events" in ledger
+    if cursor and not resumable:
+        # 旧游标没有事件快照时从头重扫，不编造先前页事件。
+        cursor = None
+    if resumable:
+        pulled = _Pull(
+            items=list(ledger.get("pending_items", [])),
+            events=list(ledger.get("pending_events", [])),
+        )
+    else:
+        pulled = _Pull()
     pages = 0
     while pages < page_budget:
         result = _query_with_backoff(
@@ -394,6 +401,7 @@ def _pull_pages(project, transport, ledger, report, clock, pause, page_budget: i
         if not page_info.get("hasNextPage"):
             ledger["cursor"] = ""
             ledger.pop("pending_items", None)
+            ledger.pop("pending_events", None)
             pulled.completed = True
             return pulled
         end_cursor = page_info.get("endCursor") or ""
@@ -405,6 +413,7 @@ def _pull_pages(project, transport, ledger, report, clock, pause, page_budget: i
         cursor = end_cursor
         ledger["cursor"] = end_cursor
         ledger["pending_items"] = list(pulled.items)
+        ledger["pending_events"] = list(pulled.events)
     report.partial = True
     report.reason = "PARTIAL"
     pulled.early_reason = "PARTIAL"
@@ -660,10 +669,8 @@ def _draft_body(task: Mapping[str, Any], task_id: str, delivery_id: str) -> str:
 
 
 def _load_status_options(transport, report: SyncReport, project_id: str) -> dict[str, tuple[str, str]]:
-    report.attempted_network = True
-    report.network_reads += 1
-    result = transport.query(_STATUS_FIELDS_QUERY, {"projectId": project_id})
-    if not isinstance(result, GithubResult) or not result.ok:
+    result = _bounded_query(transport, report, _STATUS_FIELDS_QUERY, {"projectId": project_id})
+    if not result.ok:
         return {}
     data = result.data or {}
     node = data.get("node") if isinstance(data, Mapping) else None
@@ -732,7 +739,11 @@ def _execute_action(project, action, task, normalized, transport, report: SyncRe
             ledger.setdefault("tasks", {}).setdefault(action["task_id"], {})["item_id"] = created
             ledger.setdefault("deliveries", {})[action["delivery_id"]] = {"applied": True, "item_id": created}
             return
-        if result.data is None and (
+        if not created and (result.http_status == 429 or _is_rate_limited(result)):
+            # 限流没有创建出远端卡片，允许退避后重试，不能永久锁死。
+            action["attempted"] = False
+            _save_ledger(project, ledger)
+        elif result.data is None and (
             result.http_status in {401, 403}
             or _error_code(result) in {"GRAPHQL_VALIDATION_FAILED", "INSUFFICIENT_SCOPES", "UNAUTHORIZED", "FORBIDDEN"}
         ) and not _is_rate_limited(result):
@@ -790,14 +801,25 @@ def _execute_action(project, action, task, normalized, transport, report: SyncRe
     action["status"] = "failed"
 
 
+def _bounded_query(transport, report: SyncReport, query: str, variables: dict) -> GithubResult:
+    """写入和状态选项读取走与查询相同的有界退避。"""
+    outcome = _query_with_backoff(
+        transport, query, variables, {}, report, time.time, time.sleep, None,
+    )
+    if isinstance(outcome, GithubResult):
+        return outcome
+    if outcome == "RATE_LIMITED":
+        return GithubResult(data=None, http_status=429, graphql_errors=({"code": "RATE_LIMITED"},))
+    if outcome == "CREDENTIALS_ABSENT":
+        return GithubResult(data=None, graphql_errors=({"code": "CREDENTIALS_ABSENT"},))
+    return GithubResult(data=None, graphql_errors=({"code": "FAILED"},))
+
+
 def _mutate(transport, report: SyncReport, query: str, variables: dict) -> GithubResult:
     if "deleteProjectV2Item" in query:
         report.network_writes += 0
         return GithubResult(data=None, graphql_errors=({"code": "FORBIDDEN"},))
-    report.attempted_network = True
-    result = transport.query(query, dict(variables))
-    report.network_writes += 1
-    return result
+    return _bounded_query(transport, report, query, variables)
 
 
 def _find_existing(normalized, action, ledger) -> str:
@@ -921,6 +943,11 @@ def _diff_tasks(project, tasks, normalized, ledger, report: SyncReport) -> None:
         link["external"] = external
         if _is_acceptance_status(str(external.get("status") or "")):
             _add_result(report, task_id, "EXTERNAL_ACCEPTANCE_IGNORED")
+        if link.get("contract_locked") and _contract_released(task, link):
+            link["contract_locked"] = False
+            link.pop("contract_locked_at", None)
+            link["baseline"] = {"yy": dict(yy_view), "gh": dict(external)}
+            stored = link["baseline"]
         if not isinstance(stored, dict) or not isinstance(stored.get("yy"), dict) or not isinstance(stored.get("gh"), dict):
             link["baseline"] = {"yy": dict(yy_view), "gh": dict(external)}
         elif link.get("contract_locked") and not _contract_released(task, link):
@@ -1232,6 +1259,11 @@ def _load_ledger(project: ProjectRecord) -> dict:
         raise ValueError("Invalid sync ledger")
     if not isinstance(data.get("pending_items", []), list):
         raise ValueError("Invalid sync ledger")
+    if "pending_events" in data and (
+        not isinstance(data["pending_events"], list)
+        or not all(isinstance(item, dict) for item in data["pending_events"])
+    ):
+        raise ValueError("Invalid sync page")
     if not isinstance(data["cursor"], str) or not all(isinstance(link, dict) for link in data["tasks"].values()):
         raise ValueError("Invalid sync ledger")
     for action in data["actions"]:
