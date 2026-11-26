@@ -60,6 +60,13 @@ def managed_toml_block(python: str, script: str, registry: str) -> str:
     )
 
 
+def _toml_same(left: str, right: str) -> bool:
+    try:
+        return tomllib.loads(left.replace("\r\n", "\n")) == tomllib.loads(right.replace("\r\n", "\n"))
+    except tomllib.TOMLDecodeError:
+        return False
+
+
 def _loads_toml(text: str, label: str) -> None:
     try:
         tomllib.loads(text)
@@ -89,8 +96,9 @@ def merge_toml(original: str | None, block: str, recorded_hash: str | None) -> s
             current_for_hash = current + "\n"
         else:
             current_for_hash = current
-        current_hash = sha256_bytes(current_for_hash.encode("utf-8"))
-        if current_hash == planned_hash:
+        current_hash = sha256_bytes(current_for_hash.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8"))
+        planned_hash = sha256_bytes(block.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8"))
+        if current_hash == planned_hash or _toml_same(current, block):
             return original
         if recorded_hash is None or current_hash != recorded_hash:
             raise OnboardError(

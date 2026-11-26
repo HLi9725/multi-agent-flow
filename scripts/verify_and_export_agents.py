@@ -325,15 +325,20 @@ def safe_symlink(source_dir, target_link_path, relative=True):
             return False  # 已存在实体目录/文件，跳过
 
     try:
-        link_source = os.path.relpath(source_dir, parent) if relative else os.path.abspath(source_dir)
+        try:
+            link_source = os.path.relpath(source_dir, parent) if relative else os.path.abspath(source_dir)
+        except ValueError:
+            link_source = os.path.abspath(source_dir)
         os.symlink(link_source, target_link_path)
         return True
-    except (OSError, NotImplementedError):
-        # Windows / 受限环境回退：如果无法创建 symlink，创建 Junction 或提示
+    except (OSError, NotImplementedError, ValueError):
         if sys.platform == "win32":
-            cmd = f'mklink /J "{target_link_path}" "{source_dir}"'
-            if os.system(cmd) == 0:
+            try:
+                import _winapi
+                _winapi.CreateJunction(os.path.abspath(source_dir), target_link_path)
                 return True
+            except (AttributeError, OSError):
+                return False
         return False
 
 def detect_active_platforms(platforms_config, global_mode=False):
@@ -693,6 +698,19 @@ def main():
     print(f"[START] [Multi-Agent Flow] 跨平台 Skill 自动挂载与 Subagent 导出 · {mode_label}")
     print("==============================================================================")
 
+    snapshot_path = os.path.join(PROJECT_ROOT, "rules", "contract-snapshot.json")
+    if not os.path.isfile(snapshot_path):
+        print("[ERROR] 缺少 rules/contract-snapshot.json，拒绝在没有契约基线时继续导出")
+        sys.exit(1)
+    from _lib.core.workflow_policy import compare_contract
+    with open(snapshot_path, "r", encoding="utf-8") as handle:
+        recorded_contract = json.load(handle)
+    drift = compare_contract(recorded_contract)
+    if drift:
+        for item in drift:
+            print(f"[ERROR] 契约漂移，拒绝静默覆盖: {item}")
+        sys.exit(1)
+
     missing_agents, verify_failures, total_exported = export_platform_assets(
         platforms_config, active_platforms, global_mode=args.global_mode)
 
@@ -718,20 +736,6 @@ def main():
         print("[FAILED] 全局模式未探测到任何已安装的 Agent 宿主（各平台用户级目录均不存在）！")
         print("         请先安装至少一个宿主（Claude Code / Codex / Antigravity），或用项目级模式。")
         print("==============================================================================")
-        sys.exit(1)
-
-    snapshot_path = os.path.join(PROJECT_ROOT, "rules", "contract-snapshot.json")
-    if os.path.isfile(snapshot_path):
-        from _lib.core.workflow_policy import compare_contract
-        with open(snapshot_path, "r", encoding="utf-8") as handle:
-            recorded_contract = json.load(handle)
-        drift = compare_contract(recorded_contract)
-        if drift:
-            for item in drift:
-                print(f"[ERROR] 契约漂移，拒绝静默覆盖: {item}")
-            sys.exit(1)
-    else:
-        print("[ERROR] 缺少 rules/contract-snapshot.json，拒绝在没有契约基线时继续导出")
         sys.exit(1)
 
     if missing_agents or verify_failures or (exportable and total_exported == 0):

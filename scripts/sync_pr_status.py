@@ -29,7 +29,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-from paths import resolve_data_root, project_root, runtime_config_path
+from paths import resolve_data_root, project_root
 from _lib.boards.board_adapter_factory import get_board_adapter
 from _lib.boards.offline_board_adapter import OfflineBoardAdapter
 from transition_task import transition_task_pipeline
@@ -65,7 +65,7 @@ def extract_pr_identifiers(text: str) -> List[Dict[str, str]]:
             })
 
     # 2. 匹配 PR #123 或 PR#123 或 [PR: 123]
-    pr_num_pattern = r"(?:PR|Pull Request|PR\s*:)\s*#?(\d+)"
+    pr_num_pattern = r"(?i)(?<![A-Za-z])(?:PR|Pull Request)\s*#?\s*(\d+)\b"
     for m in re.finditer(pr_num_pattern, text, re.IGNORECASE):
         number = m.group(1)
         if number not in seen:
@@ -101,6 +101,8 @@ def query_pr_status(pr_ref: str, repo: Optional[str] = None, project_dir: Option
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             cwd=cwd,
             timeout=10,
         )
@@ -145,7 +147,7 @@ def sync_blocked_prs(
     board_file = os.path.join(data_root, "user_data", "board.json")
 
     transition_config = config_path
-    if project_dir and not transition_config:
+    if not transition_config:
         config_candidates = (
             os.path.join(data_root, "user_data", "workflow.config.yaml"),
             os.path.join(data_root, "config", "workflow.config.yaml"),
@@ -217,7 +219,7 @@ def sync_blocked_prs(
         if not pr_list:
             continue
 
-        target_pr = pr_list[0]
+        target_pr = max(pr_list, key=lambda item: int(item["number"]))
         pr_ref = target_pr["number"]
         repo = target_pr.get("repo")
 
@@ -359,7 +361,7 @@ def format_pm_notification_card(notifications: List[Dict[str, Any]]) -> str:
         lines.append(f"{idx}. 任务卡: [{n['task_id']}] {n['task_name']}")
         lines.append(f"   • PR 详情: #{n['pr_number']} ({n['pr_title'] or n['pr_url']})")
         lines.append(f"   • 目标分支: {n['base_ref']} (Merge SHA: {n['merge_sha']})")
-        lines.append(f"   • 状态变更: 【已阻塞】 ➔ 【已完成】 (经办人已收敛至 严经理)")
+        lines.append("   • 状态变更: 【已阻塞】 ➔ 【已完成】 (经办人已收敛至 严经理)")
 
     lines.append("-" * 64)
     lines.append("🚀 请 PM 严经理 (@flow-pm) 审阅合流凭证与测试结果，执行终态【已验收】签署：")

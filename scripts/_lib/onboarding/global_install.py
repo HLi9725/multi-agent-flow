@@ -12,8 +12,9 @@ import json
 import os
 import re
 import shutil
-import subprocess
+import stat
 import sys
+import subprocess
 import time
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -85,7 +86,7 @@ def install(source: str, ref: str, dest: str) -> dict:
     source = source or DEFAULT_SOURCE
     ref = ref or DEFAULT_REF
     dest = os.path.abspath(dest or default_dest())
-    if not ref.strip() or any(part == ".." for part in re.split(r"[\\/]", ref)):
+    if not ref.strip() or ref.strip().startswith("-") or any(part == ".." for part in re.split(r"[\\/]", ref)):
         raise InstallError("REF", "版本引用无效")
     url = repo_url(source)
     if os.path.basename(os.path.dirname(os.path.realpath(dest))) == ".yy-flow":
@@ -135,7 +136,7 @@ def install(source: str, ref: str, dest: str) -> dict:
         }
         _write_markers(dest, record)
         if os.path.isdir(parked_previous):
-            shutil.rmtree(parked_previous)
+            _rmtree(parked_previous)
         return {"ok": True, "sha": sha.lower(), "source": source, "ref": ref, "dest": dest, "message": "共享正本已更新"}
     except Exception:
         _restore(dest, previous, parked_previous, swapped)
@@ -144,7 +145,7 @@ def install(source: str, ref: str, dest: str) -> dict:
         if handle is not None:
             release_lock(handle)
         if os.path.isdir(staging):
-            shutil.rmtree(staging, ignore_errors=True)
+            _rmtree(staging)
 
 
 def _reject_unsafe_dest(dest: str) -> None:
@@ -155,6 +156,8 @@ def _reject_unsafe_dest(dest: str) -> None:
     if os.path.isfile(os.path.join(dest, "user_data", "board.json")):
         raise InstallError("POLLUTED", "正本含 user_data/board.json，拒绝把运行数据当成可更新代码")
     if os.path.isdir(os.path.join(dest, ".git")):
+        if not _is_managed_copy(dest):
+            raise InstallError("DEST", "目标含 Git 元数据但不是受管正本，拒绝替换")
         proc = run_git(["-C", dest, "status", "--porcelain"])
         if _foreign_dirty(proc.stdout or "").strip():
             raise InstallError("DIRTY", "正本有未提交改动，已停止且不会自动 stash")
@@ -186,6 +189,18 @@ def _foreign_dirty(stdout: str) -> str:
     return "\n".join(kept)
 
 
+def _rmtree(path: str) -> None:
+    def _clear(func, target, exc):
+        del exc
+        os.chmod(target, stat.S_IWRITE)
+        func(target)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_clear)
+    else:
+        shutil.rmtree(path, onerror=_clear)
+
+
 def _is_managed_copy(path: str) -> bool:
     return os.path.isfile(os.path.join(path, "install-record.json")) or os.path.isfile(os.path.join(path, ".yy-flow-shared"))
 
@@ -208,7 +223,7 @@ def _restore(dest: str, previous: str, parked_previous: str, swapped: bool) -> N
     try:
         if swapped and os.path.exists(dest):
             if os.path.exists(failed):
-                shutil.rmtree(failed, ignore_errors=True)
+                _rmtree(failed)
             os.replace(dest, failed)
         if swapped and os.path.exists(previous) and not os.path.exists(dest):
             os.replace(previous, dest)

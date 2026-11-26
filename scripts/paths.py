@@ -114,6 +114,10 @@ def resolve_data_root(explicit=None, env=None, cwd=None) -> str:
     if env_root:
         return os.path.abspath(env_root)
 
+    cwd_board = os.path.join(cwd, ".yy-flow", "user_data", "board.json")
+    if os.path.isfile(cwd_board):
+        return os.path.abspath(os.path.join(cwd, ".yy-flow"))
+
     # 3. .yy-flow 布局：skill 位于 <X>/.yy-flow/skill → <X>/.yy-flow（自定位，不依赖 CWD）
     yyflow = _yyflow_data_root()
     if yyflow:

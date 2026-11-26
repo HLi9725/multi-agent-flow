@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import socket
 import urllib.error
 import urllib.request
 from ..core.file_lock import acquire_lock, LockBusyError
@@ -219,6 +221,8 @@ def run_sync(
             return _run_sync_locked(project, **kwargs)
     except LockBusyError:
         return SyncReport(reason="LOCK_BUSY")
+    except (TimeoutError, socket.timeout, urllib.error.URLError, http.client.RemoteDisconnected, http.client.HTTPException):
+        return SyncReport(reason="FAILED")
     except (OSError, ValueError, UnicodeError):
         # Do not print paths, transport exceptions or persisted payloads.
         return SyncReport(reason="LOCAL_STATE_INVALID")
@@ -929,7 +933,7 @@ def _diff_tasks(project, tasks, normalized, ledger, report: SyncReport) -> None:
                 gh_changed = external.get(name, "") != stored["gh"].get(name, "")
                 if name in {"title", "body"} and gh_changed and not yy_changed:
                     contract = True
-                if yy_changed and gh_changed:
+                if yy_changed and gh_changed and str(yy_view.get(name, "")) != str(external.get(name, "")):
                     conflict_fields.append(name)
             if conflict_fields:
                 _add_result(report, task_id, "CONFLICT", fields=conflict_fields)

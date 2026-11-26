@@ -78,11 +78,11 @@ def execute(args: argparse.Namespace) -> dict:
     if args.skip_self_check and not args.apply:
         raise OnboardError("USAGE", "--skip-self-check 只能与 --apply 一起使用，且不等于现场验证")
     if args.diagnose:
-        return diagnose(args.project_root)
+        return diagnose(args.project_root, getattr(args, "skill_root", None))
     if args.remove:
         return remove_managed(args, write=bool(args.apply) and not args.dry_run)
     if args.recover:
-        return recover(args.project_root, write=bool(args.apply) and not args.dry_run)
+        return recover(args.project_root, write=bool(args.apply) and not args.dry_run, skill_root=getattr(args, "skill_root", None))
     return setup(args, write=bool(args.apply) and not args.dry_run)
 
 
@@ -127,6 +127,9 @@ def setup(args: argparse.Namespace, write: bool) -> dict:
             _validate_progress_paths(layout, progress)
             txn.rollback(progress, layout.project_root)
             txn.save_json(txn.progress_path(layout.data_root), progress)
+            layout = resolve_layout(args.project_root, args.skill_root)
+            document = registry_document(layout, os_user, code_version(layout.skill_root))
+            registry_text = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
             existing_state = _state(layout)
             entry_hashes = (existing_state or {}).get("entry_hashes", {})
         link_label = _ensure_skill_link(layout)
@@ -231,11 +234,11 @@ def setup(args: argparse.Namespace, write: bool) -> dict:
         release_lock(handle)
 
 
-def diagnose(project_root: str) -> dict:
-    layout = resolve_layout(project_root, None) if _can_resolve(project_root) else None
+def diagnose(project_root: str, skill_root: str | None = None) -> dict:
+    layout = resolve_layout(project_root, skill_root) if _can_resolve(project_root) else None
     if layout is None:
         try:
-            layout = resolve_layout(project_root, None)
+            layout = resolve_layout(project_root, skill_root)
         except OnboardError as exc:
             return {
                 "ok": True,
@@ -270,8 +273,8 @@ def diagnose(project_root: str) -> dict:
     }
 
 
-def recover(project_root: str, write: bool) -> dict:
-    layout = resolve_layout(project_root, None)
+def recover(project_root: str, write: bool, skill_root: str | None = None) -> dict:
+    layout = resolve_layout(project_root, skill_root)
     _preflight_paths(layout, [])
     progress = txn.load_json(txn.progress_path(layout.data_root))
     if progress:

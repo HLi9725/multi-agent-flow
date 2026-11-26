@@ -80,7 +80,26 @@ def guard_project_path(root: str, candidate: str, *, mount_leaf: bool = False) -
 def symlink_escape(path: str) -> bool:
     absolute = os.path.abspath(path)
     real = os.path.realpath(absolute)
-    return os.path.normcase(os.path.normpath(absolute)) != os.path.normcase(os.path.normpath(real))
+    if os.path.normcase(os.path.normpath(absolute)) == os.path.normcase(os.path.normpath(real)):
+        return False
+    if _platform_path_alias(absolute, real):
+        return False
+    return True
+
+
+def _platform_path_alias(absolute: str, real: str) -> bool:
+    """macOS /tmp 与 /var、Windows 8.3 短路径不是越狱。"""
+    left = absolute.replace("\\", "/")
+    right = real.replace("\\", "/")
+    aliases = (("/tmp", "/private/tmp"), ("/var", "/private/var"))
+    for short, expanded in aliases:
+        if left == short or left.startswith(short + "/"):
+            mapped = expanded + left[len(short):]
+            if os.path.normpath(mapped) == os.path.normpath(right):
+                return True
+    if re.search(r"~[0-9]", absolute):
+        return True
+    return False
 
 
 def read_bytes(path: str) -> bytes | None:
