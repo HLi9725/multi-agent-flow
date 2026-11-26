@@ -1146,6 +1146,65 @@ def independent_review_allowed(policy: Optional[Mapping[str, Any]]) -> bool:
     return not (isinstance(policy, Mapping) and policy.get("profile_id") == "lite")
 
 
+def standard_review_gate_needed(
+    board_status: str,
+    profile_id: Optional[str],
+    candidate_commit: Optional[str],
+    skip_reviewer: bool,
+) -> bool:
+    """Lite 暂停后改走 Standard 时，审查前必须先补上 进行中 -> 审查中。"""
+    return bool(
+        not skip_reviewer
+        and board_status == "进行中"
+        and candidate_commit
+        and profile_id not in ("lite", "docs-short")
+    )
+
+
+def lite_builder_rejection_skips_user_recovery(
+    current_role: str,
+    pending_mcp: str,
+    board_status: str,
+) -> bool:
+    """Lite 检查/Verifier 退回不是用户验收的 REJECTION_PENDING 写前日志。"""
+    return current_role == "BUILDER" and not pending_mcp and board_status != "已完成"
+
+
+def session_belongs_to_task(session_id: str, task_id: str) -> bool:
+    """任务编号按标识边界匹配，取消 T1 不得命中 T10。"""
+    if not session_id or not task_id:
+        return False
+    return re.search(
+        rf"(?i)(?<![A-Za-z0-9]){re.escape(task_id)}(?![A-Za-z0-9])",
+        session_id,
+    ) is not None
+
+
+def _porcelain_z_paths(blob: str) -> List[str]:
+    """解析 `git status --porcelain -z`。重命名记录包含旧路径和新路径。"""
+    parts = (blob or "").split("\0")
+    paths: List[str] = []
+    index = 0
+    while index < len(parts):
+        entry = parts[index]
+        index += 1
+        if not entry:
+            continue
+        status = entry[:2]
+        path = entry[3:] if len(entry) >= 4 else ""
+        if status[:1] in {"R", "C"}:
+            new_path = parts[index] if index < len(parts) else ""
+            index += 1
+            if path:
+                paths.append(path)
+            if new_path:
+                paths.append(new_path)
+            continue
+        if path:
+            paths.append(path)
+    return paths
+
+
 def _execution_options_from_spec(spec: TaskExecutionSpec) -> Dict[str, Any]:
     """Persist effective runtime choices so resume cannot silently change hosts or gates."""
     options = {
@@ -2058,27 +2117,27 @@ class ProductionRunner:
             raise ProductionRunnerError("Invalid candidate commit for Reviewer bundle (Fail-Closed).")
 
         stat = subprocess.check_output(
-            ["git", "diff", "--stat", baseline_commit, candidate_commit, "--"],
+            ["git", "-c", "core.quotepath=false", "diff", "--stat", baseline_commit, candidate_commit, "--"],
             cwd=worktree_dir,
             stderr=subprocess.STDOUT,
             encoding="utf-8",
             errors="replace",
         ).strip()
         patch = subprocess.check_output(
-            ["git", "diff", "--no-ext-diff", "--unified=40", baseline_commit, candidate_commit, "--"],
+            ["git", "-c", "core.quotepath=false", "diff", "--no-ext-diff", "--unified=40", baseline_commit, candidate_commit, "--"],
             cwd=worktree_dir,
             stderr=subprocess.STDOUT,
             encoding="utf-8",
             errors="replace",
         )
         changed_output = subprocess.check_output(
-            ["git", "diff", "--name-only", baseline_commit, candidate_commit, "--"],
+            ["git", "-c", "core.quotepath=false", "diff", "-z", "--name-only", baseline_commit, candidate_commit, "--"],
             cwd=worktree_dir,
             stderr=subprocess.STDOUT,
             encoding="utf-8",
             errors="replace",
         )
-        changed_files = tuple(line.strip() for line in changed_output.splitlines() if line.strip())
+        changed_files = tuple(part for part in changed_output.split("\0") if part.strip())
 
         symbols = []
         symbol_pattern = re.compile(
@@ -2094,7 +2153,7 @@ class ProductionRunner:
         reference_lines = []
         for symbol in symbols:
             proc = subprocess.run(
-                ["git", "grep", "-n", "-F", symbol, candidate_commit, "--"],
+                ["git", "-c", "core.quotepath=false", "grep", "-n", "-F", symbol, candidate_commit, "--"],
                 cwd=worktree_dir,
                 capture_output=True,
                 text=True,
@@ -2324,18 +2383,13 @@ class ProductionRunner:
         }
         try:
             status_out = subprocess.check_output(
-                ["git", "status", "--porcelain", "--untracked-files=all"],
+                ["git", "-c", "core.quotepath=false", "status", "--porcelain", "-z", "--untracked-files=all"],
                 cwd=worktree_dir,
                 stderr=subprocess.DEVNULL,
                 encoding="utf-8",
                 errors="replace",
             )
-            for line in status_out.splitlines():
-                if not line.strip():
-                    continue
-                file_rel = line[3:].strip()
-                if file_rel.startswith('"') and file_rel.endswith('"'):
-                    file_rel = file_rel[1:-1]
+            for file_rel in _porcelain_z_paths(status_out):
                 normalized_rel = file_rel.replace("\\", "/").rstrip("/")
                 path_parts = tuple(part for part in normalized_rel.split("/") if part)
                 is_runner_control = bool(re.match(
@@ -3109,8 +3163,9 @@ class ProductionRunner:
                         uncertain_failure = False
                         diagnostic_deadline = time.monotonic() + float(spec.qa_timeout_seconds)
                         if self._get_git_commit(worktree_dir) != candidate_commit or subprocess.check_output(
-                            ["git", "status", "--porcelain=v1"], cwd=worktree_dir, text=True
-                        ).strip():
+                            ["git", "-c", "core.quotepath=false", "status", "--porcelain=v1", "-z"],
+                            cwd=worktree_dir, text=True, encoding="utf-8", errors="replace",
+                        ).replace("\0", "").strip():
                             raise ProductionRunnerError("Legacy diagnostics require a clean, unchanged candidate")
                         for command in spec.test_commands or (spec.test_command or "python -m pytest -q",):
                             valid, error, argv = _validate_qa_test_command(command, worktree_dir)
@@ -3134,8 +3189,9 @@ class ProductionRunner:
                         checkpoint = replace(checkpoint, defects_history=tuple(defects_history))
                         self.checkpoint_store.save_checkpoint(checkpoint)
                         if self._get_git_commit(worktree_dir) != candidate_commit or subprocess.check_output(
-                            ["git", "status", "--porcelain=v1"], cwd=worktree_dir, text=True
-                        ).strip():
+                            ["git", "-c", "core.quotepath=false", "status", "--porcelain=v1", "-z"],
+                            cwd=worktree_dir, text=True, encoding="utf-8", errors="replace",
+                        ).replace("\0", "").strip():
                             raise ProductionRunnerError("Candidate changed during legacy diagnostic commands")
                         if uncertain_failure:
                             # Do not mark this incomplete diagnosis as ready for
@@ -3747,6 +3803,31 @@ class ProductionRunner:
                         skip_builder = False
                         skip_reviewer = False
                         continue
+                if standard_review_gate_needed(
+                    current_board_status,
+                    saved_policy.get("profile_id"),
+                    candidate_commit,
+                    skip_reviewer,
+                ):
+                    ok_trans, err_trans = self._do_state_transition(
+                        spec.authority_root, task_id, "DEV", "进行中", "审查中", "周审查",
+                        f"轻量策略恢复为 Standard，补齐审查门禁，候选提交: {candidate_commit}",
+                        spec.task_type,
+                    )
+                    if not ok_trans:
+                        return RunnerResult(
+                            success=False, state=RunnerState.FAILED.value, task_id=task_id,
+                            candidate_commit=candidate_commit,
+                            message=f"Failed to transition state to 审查中: {err_trans}",
+                        )
+                    current_board_status = "审查中"
+                    checkpoint = replace(
+                        checkpoint,
+                        state=RunnerState.REVIEWING.value,
+                        current_role="REVIEWER",
+                        updated_at=time.time(),
+                    )
+                    self.checkpoint_store.save_checkpoint(checkpoint)
                 skip_builder = False
 
             # STAGE 2: ANTIGRAVITY REVIEWER
@@ -5686,7 +5767,15 @@ class ProductionRunner:
             )
             self.checkpoint_store.save_checkpoint(ckpt)
 
-        if ckpt.state == RunnerState.REJECTION_PENDING.value:
+        pending_mcp_early = ""
+        if isinstance(ckpt.approval_diagnostics, Mapping):
+            pending_mcp_early = str(ckpt.approval_diagnostics.get("pending_mcp_confirmation_id") or "")
+        if (
+            ckpt.state == RunnerState.REJECTION_PENDING.value
+            and not lite_builder_rejection_skips_user_recovery(
+                ckpt.current_role, pending_mcp_early, spec.status_at_read,
+            )
+        ):
             if spec.status_at_read == '已完成':
                 ok, error = self._do_state_transition(spec.authority_root, task_id, 'PM',
                     '已完成', '已退回', spec.owner or '李开发',
@@ -6401,7 +6490,9 @@ class ProductionRunner:
                             sessions_to_cancel = [
                                 s_data.get("handle")
                                 for s_data in adapter._running_sessions.values()
-                                if s_data.get("handle") and (task_id in s_data.get("handle").session_id or task_id.lower() in s_data.get("handle").session_id)
+                                if s_data.get("handle") and session_belongs_to_task(
+                                    s_data.get("handle").session_id, task_id,
+                                )
                             ]
                         for h in sessions_to_cancel:
                             if h:

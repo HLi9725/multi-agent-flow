@@ -653,7 +653,15 @@ def resume_policy(
             "budget_consumed": consumed,
             "risk_signals": risk["risk_signals"],
         }
-    target = (requested_profile or frozen.get("profile_id") or PROFILE_STANDARD).lower()
+    requested_name = (requested_profile or "").strip().lower()
+    if requested_name == "auto":
+        return {
+            "ok": False,
+            "state": "NEEDS_USER_INPUT",
+            "message": "拒绝将 auto 写入冻结策略",
+            "budget_consumed": consumed,
+        }
+    target = (requested_name or str(frozen.get("profile_id") or PROFILE_STANDARD)).lower()
     current = str(frozen.get("profile_id") or PROFILE_STANDARD)
     defects = list(open_defects or frozen.get("open_defects") or [])
     if target != current:
@@ -673,20 +681,47 @@ def resume_policy(
                     "message": "不得用降级消除已有缺陷",
                     "budget_consumed": consumed,
                 }
-        else:
-            added = [item for item in _gates_for(target) if item not in _gates_for(current)]
-            if not added and target != current:
-                added = _gates_for(target)
+            downgraded = dict(frozen)
+            downgraded["profile_id"] = target
+            risk_after = evaluate_candidate_risk(downgraded, files, "")
+            if risk_after["stop_for_replan"] or risk_after["risk_level"] == "high":
+                return {
+                    "ok": False,
+                    "state": "NEEDS_USER_INPUT",
+                    "message": risk_after["message"] or "风险升级，停止轻量路径并重新计划",
+                    "budget_consumed": consumed,
+                    "risk_signals": risk_after["risk_signals"],
+                }
             return {
                 "ok": True,
                 "state": "READY",
-                "message": "Profile 升级需完成新增检查",
+                "message": "已授权降级",
                 "profile_id": target,
                 "required_roles": _roles_for(target),
-                "added_gates": added,
+                "gates": _gates_for(target),
                 "budget_consumed": consumed,
+                "candidate_commit": candidate_commit,
                 "repeat_completed_stages": False,
             }
+        added = [item for item in _gates_for(target) if item not in _gates_for(current)]
+        if not added and target != current:
+            added = [item for item in _gates_for(target) if item not in list(frozen.get("gates") or [])]
+        base_gates = list(frozen.get("gates") or _gates_for(current))
+        full_gates = list(base_gates)
+        for item in _gates_for(target):
+            if item not in full_gates:
+                full_gates.append(item)
+        return {
+            "ok": True,
+            "state": "READY",
+            "message": "Profile 升级需完成新增检查",
+            "profile_id": target,
+            "required_roles": _roles_for(target),
+            "added_gates": added,
+            "gates": full_gates,
+            "budget_consumed": consumed,
+            "repeat_completed_stages": False,
+        }
     return {
         "ok": True,
         "state": "READY",
@@ -702,7 +737,7 @@ def resume_policy(
 def completion_context(data_root: str, task_id: str) -> Dict[str, Any]:
     """Read the frozen checkpoint context used to re-scan and bind completion evidence."""
     import glob
-    matches = glob.glob(os.path.join(data_root, "runner_checkpoints", "*", task_id + ".json"))
+    matches = glob.glob(os.path.join(glob.escape(data_root), "runner_checkpoints", "*", task_id + ".json"))
     if len(matches) != 1:
         return {}
     with open(matches[0], "r", encoding="utf-8") as handle:
@@ -714,8 +749,8 @@ def completion_context(data_root: str, task_id: str) -> Dict[str, Any]:
     files: List[Dict[str, str]] = []
     if root and candidate and baseline and candidate != baseline:
         try:
-            names = subprocess_diff(root, ["diff", "--name-only", baseline, candidate])
-            for name in [line.strip() for line in names.splitlines() if line.strip()]:
+            names = subprocess_diff(root, ["diff", "-z", "--name-only", baseline, candidate])
+            for name in [item for item in names.split("\0") if item.strip()]:
                 try:
                     content = subprocess_diff(root, ["show", f"{candidate}:{name}"])
                 except Exception:
@@ -735,7 +770,12 @@ def completion_context(data_root: str, task_id: str) -> Dict[str, Any]:
 
 def subprocess_diff(repo: str, args: Sequence[str]) -> str:
     import subprocess
-    return subprocess.check_output(["git", *args], cwd=repo, encoding="utf-8", errors="replace")
+    return subprocess.check_output(
+        ["git", "-c", "core.quotepath=false", *args],
+        cwd=repo,
+        encoding="utf-8",
+        errors="replace",
+    )
 
 
 def verify_verifier_evidence(record: Any, *, candidate: str, builder_session_id: str = "") -> None:

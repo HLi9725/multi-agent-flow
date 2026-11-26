@@ -111,7 +111,7 @@ def validate_managed_transition(data_root, task_id, source, target, evidence_id=
     if not task_id:
         return
     policy, mode = _load_registered_policy(data_root, task_id)
-    matches = glob.glob(os.path.join(data_root, 'runner_checkpoints', '*', task_id + '.json'))
+    matches = glob.glob(os.path.join(glob.escape(data_root), 'runner_checkpoints', '*', task_id + '.json'))
     if not matches:
         if mode is None:
             raise EvidenceGateError(

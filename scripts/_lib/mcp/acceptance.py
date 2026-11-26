@@ -371,7 +371,6 @@ def _recover_applied(project, record, principal, decision):
         return None
     if record["recovery_contract_hash"] != _contract_hash(project, card, evidence, authority, include_journal=False):
         return None
-    mcp_id = str(record.get("confirmation_id") or "")
     if decision == "approve":
         if checkpoint is None:
             if str(record.get("runner_confirmation_request_id") or ""):
@@ -615,7 +614,7 @@ def _runner_checkpoint(project: ProjectRecord, task_id: str):
     """读取检查点对象。锁顺序是先验收记录锁，再 Runner 锁。"""
     if not task_id:
         return None
-    matches = glob.glob(os.path.join(project.data_root, "runner_checkpoints", "*", task_id + ".json"))
+    matches = glob.glob(os.path.join(glob.escape(project.data_root), "runner_checkpoints", "*", task_id + ".json"))
     if len(matches) != 1:
         return None
     data = _read_json(matches[0])
@@ -1189,7 +1188,7 @@ def _read_json(path: str) -> Dict[str, Any] | None:
 def _authority(project: ProjectRecord, card: Mapping[str, Any]) -> Dict[str, Any] | None:
     """最新候选以 Runner 检查点为准；没有检查点时才读任务卡上的候选。"""
     task_id = str(card.get("id") or "")
-    matches = glob.glob(os.path.join(project.data_root, "runner_checkpoints", "*", task_id + ".json"))
+    matches = glob.glob(os.path.join(glob.escape(project.data_root), "runner_checkpoints", "*", task_id + ".json"))
     if len(matches) > 1:
         return None
     if len(matches) == 1:

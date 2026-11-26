@@ -977,7 +977,7 @@ def _transport_capabilities(confirmed: bool) -> Any:
 def _server_confirmation_id(project: ProjectRecord, task_id: str) -> str:
     import glob
 
-    pattern = os.path.join(project.data_root, "runner_checkpoints", "*", task_id + ".json")
+    pattern = os.path.join(glob.escape(project.data_root), "runner_checkpoints", "*", task_id + ".json")
     matches = glob.glob(pattern)
     if len(matches) == 1:
         try:

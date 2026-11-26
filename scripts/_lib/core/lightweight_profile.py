@@ -9,7 +9,7 @@ import time
 from dataclasses import replace
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from .agent_schema import AgentPermissionRequiredError, AgentRequest
+from .agent_schema import AgentPermissionRequiredError, AgentRequest, AgentStatus
 from .command_observation import observe_command
 from .evidence_gate import EvidenceValidationContext
 from .evidence_schema import EvidenceMetadata, EvidenceRecord, EvidenceType
@@ -49,7 +49,7 @@ _ENVIRONMENT_SYMPTOM = re.compile(
 
 def _git(worktree: str, args: Sequence[str]) -> str:
     return subprocess.check_output(
-        ["git", *args],
+        ["git", "-c", "core.quotepath=false", *args],
         cwd=worktree,
         encoding="utf-8",
         errors="replace",
@@ -61,7 +61,10 @@ def candidate_materials(worktree: str, baseline: str, candidate: str) -> List[Di
     if not baseline or not candidate or baseline == candidate:
         return []
     diff = _git(worktree, ["diff", "--unified=3", baseline, candidate])
-    names = [line.strip() for line in _git(worktree, ["diff", "--name-only", baseline, candidate]).splitlines() if line.strip()]
+    names = [
+        item for item in _git(worktree, ["diff", "-z", "--name-only", baseline, candidate]).split("\0")
+        if item.strip()
+    ]
     files: List[Dict[str, str]] = []
     for name in names:
         try:
@@ -124,7 +127,14 @@ def bind_workflow_policy(runner: Any, spec: TaskExecutionSpec, checkpoint: Runne
         if upgraded_to != existing.get("profile_id"):
             existing["profile_id"] = upgraded_to
             existing["required_roles"] = list(decision.get("required_roles") or [])
-            existing["gates"] = list(decision.get("added_gates") or existing.get("gates") or [])
+            if decision.get("gates"):
+                existing["gates"] = list(decision["gates"])
+            else:
+                merged_gates = list(existing.get("gates") or [])
+                for item in decision.get("added_gates") or []:
+                    if item not in merged_gates:
+                        merged_gates.append(item)
+                existing["gates"] = merged_gates
             existing["verifier_evidence_id"] = ""
         spec = replace(spec, workflow_profile=existing.get("profile_id"), workflow_policy_payload=existing)
         checkpoint = replace(checkpoint, execution_options=runner_options(spec))
@@ -321,6 +331,8 @@ def _redact_check_output(runner, text: str) -> str:
 
 
 def _run_lite_command(argv: Sequence[str], cwd: str, timeout: float) -> subprocess.CompletedProcess:
+    from .production_runner import _build_qa_subprocess_env
+
     try:
         return subprocess.run(
             list(argv),
@@ -330,6 +342,7 @@ def _run_lite_command(argv: Sequence[str], cwd: str, timeout: float) -> subproce
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
+            env=_build_qa_subprocess_env(),
         )
     except subprocess.TimeoutExpired as exc:
         raise LiteEnvironmentError(f"命令超时，已暂停: {exc}") from exc
@@ -584,7 +597,7 @@ def _fail_lite_checks(
         evidence_ids=tuple(evidence_ids),
         defects_history=tuple(defects),
         current_role="BUILDER",
-        state=RunnerState.REJECTION_PENDING.value,
+        state=RunnerState.BUILDING.value,
         last_error=summary,
         candidate_commit=candidate,
     )
@@ -765,7 +778,7 @@ def _finish_lite(
         )
         runner.checkpoint_store.save_checkpoint(checkpoint)
         try:
-            handle, result, _request, checkpoint = runner._dispatch_with_transient_host_retries(
+            handle, result, dispatched, checkpoint = runner._dispatch_with_transient_host_retries(
                 adapter=adapter,
                 request=request,
                 task_id=spec.task_id,
@@ -775,18 +788,63 @@ def _finish_lite(
                 checkpoint=checkpoint,
                 spec=spec,
             )
+            session_id = str(getattr(dispatched, "session_id", "") or session_id)
         except AgentPermissionRequiredError as exc:
-            paused = replace(
+            checkpoint = replace(
                 checkpoint,
                 state=RunnerState.APPROVAL_REQUIRED.value,
                 current_role="VERIFIER",
-                last_error=str(exc),
+                approval_reason=str(exc),
+                last_error="Permission approval required",
+                updated_at=time.time(),
+            )
+            checkpoint = runner._permission_checkpoint(checkpoint, exc)
+            runner.checkpoint_store.save_checkpoint(checkpoint)
+            return "return", RunnerResult(
+                False, checkpoint.state, spec.task_id, candidate_commit=candidate_commit,
+                message="Verifier 等待授权，未扩大权限",
+                diagnostics={"approval_reason": str(exc)},
+            )
+        if result.status != AgentStatus.SUCCESS:
+            pause_message = (
+                f"Verifier execution failed with status: {result.status.value}; "
+                f"{result.error_message or (result.output or '')[:500]}"
+            )
+            paused = replace(
+                checkpoint,
+                state=RunnerState.NEEDS_USER_INPUT.value,
+                current_role="VERIFIER",
+                last_error=pause_message,
                 updated_at=time.time(),
             )
             runner.checkpoint_store.save_checkpoint(paused)
             return "return", RunnerResult(
                 False, paused.state, spec.task_id, candidate_commit=candidate_commit,
-                message="Verifier 等待授权，未扩大权限",
+                message=pause_message,
+            )
+        if result.session_id != handle.session_id:
+            return "return", RunnerResult(
+                False, RunnerState.FAILED.value, spec.task_id, candidate_commit=candidate_commit,
+                message="Verifier session ID mismatch (Fail-Closed).",
+            )
+        if not result.is_real_host:
+            return "return", RunnerResult(
+                False, RunnerState.FAILED.value, spec.task_id, candidate_commit=candidate_commit,
+                message="Verifier result is not from a real host (Fail-Closed).",
+            )
+        immutable_ok, immutable_error = runner._verify_qa_immutability(worktree, candidate_commit)
+        if not immutable_ok:
+            paused = replace(
+                checkpoint,
+                state=RunnerState.NEEDS_USER_INPUT.value,
+                current_role="VERIFIER",
+                last_error=immutable_error or "Verifier 改写了工作区",
+                updated_at=time.time(),
+            )
+            runner.checkpoint_store.save_checkpoint(paused)
+            return "return", RunnerResult(
+                False, paused.state, spec.task_id, candidate_commit=candidate_commit,
+                message=immutable_error or "Verifier 改写了工作区",
             )
         try:
             parsed = _parse_verifier(
@@ -962,6 +1020,7 @@ def _reject_lite(runner, spec, checkpoint, policy, candidate, evidence_ids, tota
     budget = dict(policy.get("budget") or {})
     budget["budget_consumed"] = total_attempts
     policy["budget"] = budget
+    exhausted = total_attempts >= spec.max_total_attempts
     spec, checkpoint = _remember(
         spec, checkpoint, policy,
         evidence_ids=tuple(evidence_ids),
@@ -969,8 +1028,8 @@ def _reject_lite(runner, spec, checkpoint, policy, candidate, evidence_ids, tota
         verifier_session_id=session_id,
         verifier_invocation_id=invocation,
         current_role="BUILDER",
-        state=RunnerState.REJECTION_PENDING.value,
-        last_error="Verifier FAIL",
+        state=RunnerState.NEEDS_USER_INPUT.value if exhausted else RunnerState.BUILDING.value,
+        last_error="预算耗尽，停止 Lite 重试" if exhausted else "Verifier FAIL",
     )
     runner.checkpoint_store.save_checkpoint(checkpoint)
     if board_status == "进行中":
@@ -980,14 +1039,16 @@ def _reject_lite(runner, spec, checkpoint, policy, candidate, evidence_ids, tota
         )
         if not ok_back:
             return "return", RunnerResult(False, RunnerState.FAILED.value, spec.task_id, message=f"Lite 退回失败: {err_back}")
-        ok_claim, err_claim = runner._do_state_transition(
-            spec.authority_root, spec.task_id, "DEV", "已退回", "进行中", "李开发",
-            "开发重新领取 Lite 退回", spec.task_type,
-        )
-        if not ok_claim:
-            return "return", RunnerResult(False, RunnerState.FAILED.value, spec.task_id, message=f"Lite 重新领取失败: {err_claim}")
-        board_status = "进行中"
-    if total_attempts >= spec.max_total_attempts:
+        board_status = "已退回"
+        if not exhausted:
+            ok_claim, err_claim = runner._do_state_transition(
+                spec.authority_root, spec.task_id, "DEV", "已退回", "进行中", "李开发",
+                "开发重新领取 Lite 退回", spec.task_type,
+            )
+            if not ok_claim:
+                return "return", RunnerResult(False, RunnerState.FAILED.value, spec.task_id, message=f"Lite 重新领取失败: {err_claim}")
+            board_status = "进行中"
+    if exhausted:
         return "return", RunnerResult(
             False, RunnerState.NEEDS_USER_INPUT.value, spec.task_id,
             candidate_commit=candidate, message="预算耗尽，停止 Lite 重试",
