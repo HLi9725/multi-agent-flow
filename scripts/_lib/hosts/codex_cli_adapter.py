@@ -2,10 +2,10 @@ from collections.abc import Mapping
 import glob
 import json
 import os
-import platform
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -15,7 +15,6 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import uuid
 
 from ..core.agent_schema import (
-    AgentCancelledError,
     AgentHandle,
     AgentInvalidHandleError,
     AgentNotSupportedError,
@@ -43,6 +42,37 @@ from ..core.adapter_manifest import (
 ALLOWED_SANDBOX_MODES: Set[str] = {"read-only", "workspace-write"}
 ALLOWED_APPROVAL_POLICIES: Set[str] = {"on-request", "never"}
 ALLOWED_WINDOWS_SANDBOX_IMPLEMENTATIONS: Set[str] = {"elevated", "unelevated"}
+
+
+def _authoritative_permission_denial(events, error_msg, stderr_text) -> bool:
+    """Host error channels only. Model prose is not a permission denial."""
+    if _is_host_permission_denial(error_msg, stderr_text):
+        return True
+    for event in events or []:
+        if not isinstance(event, Mapping):
+            continue
+        kind = str(event.get("type") or event.get("event") or "").lower()
+        if kind not in {"error", "turn.failed"}:
+            continue
+        payload = event.get("error")
+        message = event.get("message")
+        if isinstance(payload, Mapping):
+            message = message or payload.get("message")
+            payload = None
+        if _is_host_permission_denial(message, None if payload is None else str(payload)):
+            return True
+    return False
+
+
+def _close_process_pipes(process: subprocess.Popen) -> None:
+    for name in ("stdin", "stdout", "stderr"):
+        stream = getattr(process, name, None)
+        if stream is None:
+            continue
+        try:
+            stream.close()
+        except Exception:
+            pass
 
 
 def _is_host_permission_denial(*parts: Optional[str]) -> bool:
@@ -266,12 +296,18 @@ class CodexCliAdapter(BaseHostAdapter):
                 f'windows.sandbox="{self._windows_sandbox_implementation}"',
             ]
 
-        if git_common_dir and os.path.commonpath([
-            os.path.normcase(os.path.realpath(request.workspace_dir)),
-            os.path.normcase(git_common_dir),
-        ]) != os.path.normcase(os.path.realpath(request.workspace_dir)):
-            cmd.extend(["--add-dir", git_common_dir])
-        cmd.append(request.prompt)
+        if git_common_dir:
+            try:
+                outside = os.path.commonpath([
+                    os.path.normcase(os.path.realpath(request.workspace_dir)),
+                    os.path.normcase(git_common_dir),
+                ]) != os.path.normcase(os.path.realpath(request.workspace_dir))
+            except ValueError:
+                outside = False
+            if outside:
+                cmd.extend(["--add-dir", git_common_dir])
+        if not is_auto_approval and approval_policy:
+            cmd.extend(["-c", f'approval_policy="{approval_policy}"'])
 
         return cmd
 
@@ -301,15 +337,21 @@ class CodexCliAdapter(BaseHostAdapter):
         else:
             sandbox_mode = cmd[cmd.index("-s") + 1]
             approval_policy = self._default_approval_policy
+            for part in cmd:
+                if isinstance(part, str) and part.startswith('approval_policy="'):
+                    approval_policy = part[len('approval_policy="'):-1]
 
         # If real host execution is requested but executable is missing
         if self._is_real_host and (not self._executable_path or not os.path.exists(self._executable_path)):
             raise AgentNotSupportedError(f"Codex CLI executable not found at '{self._executable_path}'.")
 
         creationflags = 0
+        popen_kwargs: Dict[str, Any] = {}
         if sys.platform.startswith("win"):
             # CREATE_NEW_PROCESS_GROUP for clean process tree termination
             creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            popen_kwargs["start_new_session"] = True
 
         handle = AgentHandle(
             session_id=session_id,
@@ -347,11 +389,12 @@ class CodexCliAdapter(BaseHostAdapter):
                     cmd,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
-                    stdin=subprocess.DEVNULL,
+                    stdin=subprocess.PIPE,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    creationflags=creationflags
+                    creationflags=creationflags,
+                    **popen_kwargs,
                 )
             except Exception as e:
                 with self._lock:
@@ -427,10 +470,28 @@ class CodexCliAdapter(BaseHostAdapter):
 
         # Real process wait and stream processing
         try:
+            prompt = session_data["request"].prompt or ""
+            stdin = getattr(process, "stdin", None)
+            if stdin is not None:
+                try:
+                    stdin.write(prompt)
+                    if prompt and not prompt.endswith("\n"):
+                        stdin.write("\n")
+                    stdin.close()
+                except Exception:
+                    pass
             stdout_data, stderr_data = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             self._terminate_process_tree(process)
+            try:
+                process.wait(timeout=5)
+            except Exception:
+                pass
+            _close_process_pipes(process)
             with self._lock:
+                current = session_data.get("result")
+                if isinstance(current, AgentResult) and current.status == AgentStatus.CANCELLED:
+                    return current
                 self._running_sessions.pop(handle.session_id, None)
             raise AgentTimeoutError(f"Codex CLI session '{handle.session_id}' timed out after {timeout}s")
 
@@ -473,6 +534,9 @@ class CodexCliAdapter(BaseHostAdapter):
         )
 
         with self._lock:
+            current = session_data.get("result")
+            if isinstance(current, AgentResult) and current.status == AgentStatus.CANCELLED:
+                return current
             session_data["completed"] = True
             session_data["thread_id"] = detected_thread_id
             session_data["invocation_id"] = final_invocation_id
@@ -481,9 +545,12 @@ class CodexCliAdapter(BaseHostAdapter):
             self._session_history[handle.session_id] = session_data
             self._running_sessions.pop(handle.session_id, None)
 
-        if _is_host_permission_denial(
-            error_msg, final_output, stderr_data
-        ):
+        denial = (
+            _authoritative_permission_denial(events, error_msg, stderr_data)
+            if exit_code == 0
+            else _is_host_permission_denial(error_msg, stderr_data)
+        )
+        if denial:
             raise AgentPermissionRequiredError(
                 "Codex host denied the requested operation and requires explicit user approval. "
                 f"Host detail: {(error_msg or final_output)[:500]}"
@@ -570,16 +637,28 @@ class CodexCliAdapter(BaseHostAdapter):
                     check=False
                 )
             else:
-                process.terminate()
+                try:
+                    os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+                except Exception:
+                    process.terminate()
                 try:
                     process.wait(timeout=2.0)
                 except subprocess.TimeoutExpired:
-                    process.kill()
+                    try:
+                        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+                    except Exception:
+                        process.kill()
+                    process.wait(timeout=2.0)
         except Exception:
             try:
                 process.kill()
             except Exception:
                 pass
+        try:
+            process.wait(timeout=2.0)
+        except Exception:
+            pass
+        _close_process_pipes(process)
 
     def _parse_jsonl_output(
         self,

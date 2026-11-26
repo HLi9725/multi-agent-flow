@@ -3,9 +3,9 @@ import glob
 import json
 import math
 import os
-import platform
 import re
 import secrets
+import signal
 import shutil
 import subprocess
 import sys
@@ -16,7 +16,6 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import uuid
 
 from ..core.agent_schema import (
-    AgentCancelledError,
     AgentHandle,
     AgentInvalidHandleError,
     AgentNotSupportedError,
@@ -105,6 +104,33 @@ def _validate_antigravity_host_config() -> None:
             f"Unsafe Antigravity global permission configuration detected at '{config_path}': {details}. "
             "Remove the wildcard/bypass rules manually; --approve cannot override this safety gate."
         )
+
+
+def _event_error_text(ev: Any) -> str:
+    if isinstance(ev, str):
+        return ev
+    if not isinstance(ev, Mapping):
+        return str(ev)
+    for key in ("message", "error"):
+        value = ev.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+        if isinstance(value, Mapping):
+            nested = value.get("message") or value.get("error")
+            if nested:
+                return str(nested)
+    return str(ev)
+
+
+def _close_process_pipes(process: subprocess.Popen) -> None:
+    for name in ("stdin", "stdout", "stderr"):
+        stream = getattr(process, name, None)
+        if stream is None:
+            continue
+        try:
+            stream.close()
+        except Exception:
+            pass
 
 
 def _is_host_permission_denial(*parts: Optional[str]) -> bool:
@@ -660,7 +686,7 @@ class AntigravityAdapter(BaseHostAdapter):
             # 2. In trusted roots / directory subtrees
             in_same_repo = f_common in trusted_common_dirs
             in_trusted_tree = any(
-                f_real == tr or f_real.startswith(tr + os.sep) or tr.startswith(f_real + os.sep)
+                f_real == tr or f_real.startswith(tr + os.sep)
                 for tr in trusted_roots
             )
             if not in_same_repo and not in_trusted_tree:
@@ -845,8 +871,11 @@ class AntigravityAdapter(BaseHostAdapter):
             raise AgentNotSupportedError(f"Antigravity CLI executable not found at '{self._executable_path}'.")
 
         creationflags = 0
+        popen_kwargs: Dict[str, Any] = {}
         if sys.platform.startswith("win"):
             creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            popen_kwargs["start_new_session"] = True
 
         handle = AgentHandle(
             session_id=session_id,
@@ -887,7 +916,8 @@ class AntigravityAdapter(BaseHostAdapter):
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    creationflags=creationflags
+                    creationflags=creationflags,
+                    **popen_kwargs,
                 )
             except Exception as e:
                 with self._lock:
@@ -990,8 +1020,18 @@ class AntigravityAdapter(BaseHostAdapter):
         with self._lock:
             session_data = self._running_sessions.get(handle.session_id)
             if not session_data:
-                if handle.session_id in self._session_history:
-                    return self._session_history[handle.session_id]["result"]
+                historical = self._session_history.get(handle.session_id)
+                if historical:
+                    stored = historical.get("handle")
+                    stored_token = getattr(stored, "invocation_token", "") or ""
+                    presented = handle.invocation_token or ""
+                    if (
+                        not stored_token
+                        or len(stored_token) != len(presented)
+                        or not secrets.compare_digest(presented, stored_token)
+                    ):
+                        raise AgentInvalidHandleError("Handle invocation token mismatch")
+                    return historical["result"]
                 raise AgentInvalidHandleError(f"Session '{handle.session_id}' not found in active sessions")
 
             if handle != session_data.get("handle"):
@@ -1028,7 +1068,15 @@ class AntigravityAdapter(BaseHostAdapter):
             )
         except subprocess.TimeoutExpired:
             self._terminate_process_tree(process)
+            try:
+                process.wait(timeout=5)
+            except Exception:
+                pass
+            _close_process_pipes(process)
             with self._lock:
+                current = session_data.get("result")
+                if isinstance(current, AgentResult) and current.status == AgentStatus.CANCELLED:
+                    return current
                 self._running_sessions.pop(handle.session_id, None)
             raise AgentTimeoutError(f"Antigravity session '{handle.session_id}' timed out after {timeout}s")
 
@@ -1083,6 +1131,9 @@ class AntigravityAdapter(BaseHostAdapter):
         )
 
         with self._lock:
+            current = session_data.get("result")
+            if isinstance(current, AgentResult) and current.status == AgentStatus.CANCELLED:
+                return current
             session_data["completed"] = True
             session_data["conversation_id"] = detected_conv_id if status == AgentStatus.SUCCESS else None
             session_data["invocation_id"] = final_invocation_id
@@ -1249,13 +1300,6 @@ class AntigravityAdapter(BaseHostAdapter):
             "and verified by a trusted outer host."
         )
 
-        return ConfirmationResult(
-            request_id=req.request_id,
-            selected_option=selected,
-            is_confirmed=is_confirmed,
-            is_real_host=self._is_real_host
-        )
-
     def get_session_thread_id(self, session_id: str) -> Optional[str]:
         """Retrieve captured real conversation/thread ID."""
         with self._lock:
@@ -1294,16 +1338,28 @@ class AntigravityAdapter(BaseHostAdapter):
                     check=False
                 )
             else:
-                process.terminate()
+                try:
+                    os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+                except Exception:
+                    process.terminate()
                 try:
                     process.wait(timeout=2.0)
                 except subprocess.TimeoutExpired:
-                    process.kill()
+                    try:
+                        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+                    except Exception:
+                        process.kill()
+                    process.wait(timeout=2.0)
         except Exception:
             try:
                 process.kill()
             except Exception:
                 pass
+        try:
+            process.wait(timeout=2.0)
+        except Exception:
+            pass
+        _close_process_pipes(process)
 
     def _parse_antigravity_output(
         self,
@@ -1323,10 +1379,25 @@ class AntigravityAdapter(BaseHostAdapter):
         detected_step_id: Optional[str] = None
         detected_usage: Dict[str, Any] = {}
 
+        pending_sse_event = ""
         if stdout:
             for line in stdout.splitlines():
                 line = line.strip()
                 if not line:
+                    continue
+                if line.lower().startswith("event:"):
+                    pending_sse_event = line.split(":", 1)[1].strip().lower()
+                    continue
+                if pending_sse_event and line.lower().startswith("data:"):
+                    payload = line.split(":", 1)[1].strip()
+                    if pending_sse_event == "error":
+                        try:
+                            parsed = json.loads(payload)
+                        except Exception:
+                            parsed = payload
+                        error_msg = _event_error_text(parsed)
+                        events.append({"event": "error", "error": parsed if isinstance(parsed, dict) else payload})
+                    pending_sse_event = ""
                     continue
                 try:
                     ev = json.loads(line)
@@ -1401,13 +1472,13 @@ class AntigravityAdapter(BaseHostAdapter):
                         # messages before the final schema-constrained result. The
                         # structured result is authoritative and must not be joined
                         # with those messages.
-                        ev_type = ev.get("type", "")
-                        if ev_type in ("message", "assistant_message", "output", "text", "PLANNER_RESPONSE"):
+                        ev_type = str(ev.get("type") or ev.get("event") or "")
+                        if ev_type.lower() == "error":
+                            error_msg = _event_error_text(ev)
+                        elif ev_type in ("message", "assistant_message", "output", "text", "PLANNER_RESPONSE"):
                             content = ev.get("content") or ev.get("text") or ev.get("message")
                             if isinstance(content, str):
                                 messages.append(content)
-                        elif ev_type == "error":
-                            error_msg = ev.get("message") or ev.get("error") or str(ev)
                         elif isinstance(ev.get("result"), dict):
                             res_obj = ev["result"]
                             result_status = str(res_obj.get("status") or "").strip().upper()

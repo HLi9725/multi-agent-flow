@@ -8,10 +8,10 @@ and fail-closed workspace immutability for multi-agent flow orchestration.
 from collections.abc import Mapping
 import logging
 import os
+import re
 import secrets
 import threading
 import time
-from types import MappingProxyType
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 import uuid
 import yaml
@@ -38,6 +38,7 @@ RUNNER_MANAGED_AGENT_MAP: Dict[str, str] = {
 }
 
 VALID_SDK_TOOLS: Set[str] = {"read", "grep", "glob", "shell", "edit", "task", "mcp"}
+_API_KEY_ENV_RE = re.compile(r"^(?:CURSOR_|YY_FLOW_)[A-Z0-9_]{0,64}$")
 
 CURSOR_SESSION_TO_SDK_TOOL_MAP: Dict[str, str] = {
     "read": "read",
@@ -57,7 +58,6 @@ CURSOR_SESSION_TO_SDK_TOOL_MAP: Dict[str, str] = {
 }
 
 from ..core.agent_schema import (
-    AgentCancelledError,
     AgentHandle,
     AgentInvalidHandleError,
     AgentNotSupportedError,
@@ -92,15 +92,17 @@ def resolve_subagent_tool_policy(
     """
     del agent_id_or_name  # The markdown tools list is authoritative; the name is not a second policy.
 
+    if not isinstance(raw_tools, list):
+        raise AgentNotSupportedError("Subagent tools are missing (Fail-Closed).")
     mapped_tools: Set[str] = set()
-    if isinstance(raw_tools, list):
-        for t in raw_tools:
-            normalized = str(t).strip().lower()
-            sdk_tool = CURSOR_SESSION_TO_SDK_TOOL_MAP.get(normalized)
-            if sdk_tool and sdk_tool in VALID_SDK_TOOLS:
-                mapped_tools.add(sdk_tool)
-    else:
-        mapped_tools = set(VALID_SDK_TOOLS)
+    for t in raw_tools:
+        normalized = str(t).strip().lower()
+        if not normalized:
+            raise AgentNotSupportedError("Subagent tools contain an empty name (Fail-Closed).")
+        sdk_tool = CURSOR_SESSION_TO_SDK_TOOL_MAP.get(normalized)
+        if not sdk_tool or sdk_tool not in VALID_SDK_TOOLS:
+            raise AgentNotSupportedError(f"Illegal subagent tool '{t}' (Fail-Closed).")
+        mapped_tools.add(sdk_tool)
 
     if enable_write_tools is False:
         mapped_tools -= {"edit", "shell"}
@@ -220,25 +222,42 @@ class CursorSdkAdapter(BaseHostAdapter):
             )
         return ROLE_AGENT_MAP[role_upper]
 
+    def _controlled_agent_roots(self) -> List[str]:
+        roots = [
+            os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+        ]
+        try:
+            from ... import paths as _paths
+            for extra in (_paths.skill_root(), _paths.project_root()):
+                if extra:
+                    roots.append(extra)
+        except Exception:
+            pass
+        unique: List[str] = []
+        for root in roots:
+            real = os.path.realpath(root)
+            if real not in unique:
+                unique.append(real)
+        return unique
+
     def _load_subagent_definition(
-        self, workspace_dir: str, agent_id: str
+        self, workspace_dir: str, agent_id: str, *, managed: bool = False
     ) -> Tuple[str, str, str, Optional[List[str]], Optional[List[str]], str]:
         """
         Load subagent name, description, body prompt, tools, and disallowed_tools from .cursor/agents/{agent_id}.md.
         Enforces Fail-Closed verification on file presence and frontmatter integrity,
         and translates session-level tool names to official SDK lowercase tool names.
         """
-        repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-        candidate_paths = [
-            os.path.join(workspace_dir, ".cursor", "agents", f"{agent_id}.md"),
-            os.path.join(repo_root, ".cursor", "agents", f"{agent_id}.md"),
+        filename = f"{agent_id}.md"
+        controlled = [
+            os.path.join(root, ".cursor", "agents", filename)
+            for root in self._controlled_agent_roots()
         ]
-        try:
-            from ... import paths as _paths
-            candidate_paths.append(os.path.join(_paths.project_root(), ".cursor", "agents", f"{agent_id}.md"))
-            candidate_paths.append(os.path.join(_paths.skill_root(), ".cursor", "agents", f"{agent_id}.md"))
-        except Exception:
-            pass
+        workspace_file = os.path.join(workspace_dir, ".cursor", "agents", filename)
+        if managed and str(agent_id).startswith("flow-runner-"):
+            candidate_paths = controlled
+        else:
+            candidate_paths = [workspace_file, *controlled]
 
         target_file = None
         for p in candidate_paths:
@@ -342,7 +361,7 @@ class CursorSdkAdapter(BaseHostAdapter):
         if isinstance(request.extra_context, Mapping):
             runtime = request.extra_context.get("cursor_runtime", "local")
             sandbox_mode = request.extra_context.get("sandbox_mode")
-            if role in ("REVIEWER", "QA") and sandbox_mode == "workspace-write":
+            if role in ("REVIEWER", "QA", "VERIFIER") and sandbox_mode not in (None, "read-only", "workspace-read"):
                 raise AgentNotSupportedError(
                     f"Role '{role}' is strictly read-only and cannot request writable workspace sandbox."
                 )
@@ -360,6 +379,10 @@ class CursorSdkAdapter(BaseHostAdapter):
             custom_env = request.extra_context.get("cursor_api_key_env")
             if custom_env and str(custom_env).strip():
                 api_key_env = str(custom_env).strip()
+        if not _API_KEY_ENV_RE.fullmatch(api_key_env):
+            raise AgentNotSupportedError(
+                "cursor_api_key_env must use a CURSOR_ or YY_FLOW_ prefix (Fail-Closed)."
+            )
 
         api_key = os.environ.get(api_key_env)
         if self._is_real_host and not api_key:
@@ -371,6 +394,10 @@ class CursorSdkAdapter(BaseHostAdapter):
 
         try:
             subagent_id = self._resolve_target_agent(role, request.extra_context)
+            managed = False
+            if isinstance(request.extra_context, Mapping):
+                managed_flag = request.extra_context.get("production_runner_managed")
+                managed = managed_flag is True or str(managed_flag).lower() in ("true", "1", "yes")
             (
                 subagent_name,
                 _subagent_desc,
@@ -378,7 +405,7 @@ class CursorSdkAdapter(BaseHostAdapter):
                 sub_tools,
                 sub_disallowed,
                 _source_file,
-            ) = self._load_subagent_definition(workspace_dir, subagent_id)
+            ) = self._load_subagent_definition(workspace_dir, subagent_id, managed=managed)
             # Do not set setting_sources or dirs. Project settings would load every
             # .cursor/agents file plus the target repo's rules and MCP, and dirs does not
             # discover subagents. The role runs as this agent, with the file's tool
@@ -464,7 +491,6 @@ class CursorSdkAdapter(BaseHostAdapter):
             )
         canonical_agent_id = str(agent.agent_id)
         session_id = request.session_id.strip() if request.session_id and request.session_id.strip() else canonical_agent_id
-        run_id = str(getattr(run, "id", f"run_{uuid.uuid4().hex[:8]}"))
         handle = AgentHandle(
             session_id=session_id,
             host_id=self.adapter_id,

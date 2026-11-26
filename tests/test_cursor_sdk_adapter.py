@@ -810,7 +810,7 @@ def test_cursor_sdk_resume_existing_session(tmp_path):
 
 def test_cursor_sdk_custom_api_key_env_propagation(tmp_path, monkeypatch):
     """Verify cursor_api_key_env in extra_context takes precedence over default CURSOR_API_KEY."""
-    monkeypatch.setenv("MY_SPECIAL_CURSOR_KEY", "special_token_98765")
+    monkeypatch.setenv("CURSOR_SPECIAL_KEY", "special_token_98765")
     adapter = CursorSdkAdapter(
         is_real_host=True,
         default_model="composer-2.5",
@@ -825,7 +825,7 @@ def test_cursor_sdk_custom_api_key_env_propagation(tmp_path, monkeypatch):
         workspace_dir=str(tmp_path),
         extra_context={
             "cursor_model": "composer-2.5",
-            "cursor_api_key_env": "MY_SPECIAL_CURSOR_KEY",
+            "cursor_api_key_env": "CURSOR_SPECIAL_KEY",
         },
     )
     handle = adapter.dispatch_agent(req)
