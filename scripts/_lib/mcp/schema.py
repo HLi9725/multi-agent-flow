@@ -167,6 +167,11 @@ def tool_specs(status_enum: List[str], scopes: Any = None) -> List[Dict[str, Any
                     "wbs": {"type": "string", "maxLength": 256},
                     "owner": {"type": "string", "maxLength": 256},
                     "force_duplicate": {"type": "boolean"},
+                    "execution_mode": {
+                        "type": "string",
+                        "enum": ["standard", "lite", "docs-short", "legacy-single"],
+                        "maxLength": 32,
+                    },
                 },
                 ["project_id", "idempotency_key", "name", "type", "assignee"],
             ),

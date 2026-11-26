@@ -77,15 +77,8 @@ def main():
             force=args.force,
             no_dup_check=args.no_dup_check,
             created_state=created,
+            execution_mode=args.execution_mode or "",
         )
-        if ok and args.execution_mode:
-            import paths
-            from _lib.core.workflow_policy import record_execution_mode
-            record_execution_mode(
-                paths.resolve_data_root(),
-                str(created.get("task_id") or ""),
-                args.execution_mode,
-            )
     else:
         ok = transition_task_pipeline(
             config_path=args.config,

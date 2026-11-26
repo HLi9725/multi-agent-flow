@@ -421,7 +421,7 @@ def test_runner_resume_breakpoint_and_integrity_verification(tmp_path, monkeypat
             "builder_adapter_id": "codex_cli",
             "reviewer_adapter_id": "antigravity",
             "qa_adapter_id": "codex_cli",
-            "test_commands": ["python -m pytest test_app.py -q"],
+            "test_commands": ["python -m pytest test_app.py"],
             "reviewer_timeout_seconds": 17,
             "qa_timeout_seconds": 19,
         },

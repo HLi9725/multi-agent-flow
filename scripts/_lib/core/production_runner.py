@@ -2644,6 +2644,18 @@ class ProductionRunner:
             )
 
         try:
+            requested_mode = str(spec.workflow_profile or "").strip()
+            if requested_mode:
+                from .workflow_policy import PolicyError, record_execution_mode
+                try:
+                    record_execution_mode(spec.authority_root, spec.task_id, requested_mode)
+                except PolicyError as exc:
+                    return RunnerResult(
+                        False,
+                        RunnerState.FAILED.value,
+                        spec.task_id,
+                        message=str(exc),
+                    )
             previous = self.checkpoint_store.load_checkpoint(spec.task_id)
             if previous and not (restart_cancelled and previous.state == RunnerState.CANCELLED.value):
                 return RunnerResult(False, previous.state, spec.task_id,
@@ -4974,12 +4986,9 @@ class ProductionRunner:
                 pm_summary="",
                 frontend_passed=False,
             )
-            commands_passed = (
-                bool(test_exit_codes)
-                and all(code == 0 for code in test_exit_codes)
-                and not any(item.get("no_tests_detected") for item in command_results)
-                and proof["allowed"]
-            )
+            commands_passed = bool(proof["allowed"]) and bool(test_exit_codes) and all(
+                code == 0 for code in test_exit_codes
+            ) and not any(item.get("no_tests_detected") for item in command_results)
             qa_passed = qa_output.decision == "PASS" and commands_passed
             qa_protocol_failure = _has_protocol_defect(
                 [dict(item) for item in qa_output.defects],

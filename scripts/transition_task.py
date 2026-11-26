@@ -229,6 +229,7 @@ def _transition_task_pipeline_impl(
     expected_card_version: str = "",
     version_state: Optional[Dict[str, Any]] = None,
     created_state: Optional[Dict[str, Any]] = None,
+    execution_mode: str = "",
 ) -> bool:
     resolved_task_id = task_id or "AUTO"
     extra_log = {"task_id": resolved_task_id}
@@ -335,6 +336,13 @@ def _transition_task_pipeline_impl(
             record_audit_event(created_id, current_role, "新建", "待开始", effective_assignee, True, "显式建单", delegated_by=delegated_by, delegation_reason=delegation_reason)
             if created_state is not None:
                 created_state["task_id"] = created_id
+            if execution_mode:
+                try:
+                    from _lib.core.workflow_policy import PolicyError, record_execution_mode
+                    record_execution_mode(paths.resolve_data_root(), created_id, execution_mode)
+                except PolicyError as exc:
+                    logger.error("[FAILED]  领取前登记执行契约失败: %s", exc, extra={"task_id": created_id})
+                    return False
             return True
 
         # 从配置与现有工单解析 task_name 与 max_parallel_tasks
@@ -394,6 +402,15 @@ def _transition_task_pipeline_impl(
                 return False
             if stored_type:
                 task_type = stored_type
+
+        if execution_mode and task_id and not dry_run:
+            try:
+                from _lib.core.workflow_policy import PolicyError, record_execution_mode
+                record_execution_mode(paths.resolve_data_root(), task_id, execution_mode)
+            except PolicyError as exc:
+                logger.error("[FAILED]  领取前登记执行契约失败: %s", exc, extra=extra_log)
+                record_audit_event(task_id, current_role, from_status, to_status, assignee, False, "执行契约登记失败", delegated_by=delegated_by, delegation_reason=delegation_reason)
+                return False
 
         try:
             from _lib.core.runner_transition_gate import validate_managed_transition
@@ -644,6 +661,12 @@ def main():
     parser.add_argument("--force", action="store_true", help="重复任务校验命中时强制创建（用户已确认重复创建）")
     parser.add_argument("--no-dup-check", action="store_true", help="跳过重复任务校验")
     parser.add_argument("--runner-evidence-id", default=None, help="Persisted proof for a Runner-managed transition")
+    parser.add_argument(
+        "--execution-mode",
+        default="",
+        choices=["", "standard", "lite", "docs-short", "legacy-single"],
+        help="领取前登记执行契约",
+    )
 
     args = parser.parse_args()
 
@@ -672,6 +695,7 @@ def main():
         force=args.force,
         no_dup_check=args.no_dup_check,
         runner_evidence_id=args.runner_evidence_id,
+        execution_mode=args.execution_mode or "",
     )
 
     if not ok:

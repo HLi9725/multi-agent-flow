@@ -144,6 +144,12 @@ def validate_managed_transition(data_root, task_id, source, target, evidence_id=
             "恢复方式：以已登记的策略文件为准修正检查点，或显式重新选定同一种契约。"
             "不得静默降级或放行。"
         )
+    proving = (source, target) in protected or (source, target) == ("进行中", "已完成")
+    if proving and not mode and not checkpoint_mode:
+        raise EvidenceGateError(
+            "检查点与策略文件都未登记执行契约，保留原状态。"
+            "继续流转前必须显式选定并记录 standard、lite、docs-short 或 legacy-single。"
+        )
     if not policy:
         policy = checkpoint_policy
     elif checkpoint_policy and not policy.get("profile_id"):

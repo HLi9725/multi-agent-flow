@@ -871,6 +871,13 @@ def _create_task(
     task_id = str(created.get("task_id") or bound.get("task_id") or "")
     if not task_id:
         raise error("GATE_REJECTED", details={"reason": "CREATE"})
+    requested_mode = str(cleaned.get("execution_mode") or "").strip()
+    if requested_mode:
+        from ..core.workflow_policy import PolicyError, record_execution_mode
+        try:
+            record_execution_mode(project.data_root, task_id, requested_mode)
+        except PolicyError as exc:
+            raise error("GATE_REJECTED", details={"reason": "EXECUTION_MODE", "message": str(exc)}) from exc
     ledger.bind(
         principal_id=principal.principal_id,
         tool="create_task",

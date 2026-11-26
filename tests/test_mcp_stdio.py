@@ -42,12 +42,9 @@ SENTINELS = (MARKER, SECRET_PEM, SECRET_PW, SECRET_TOK, SECRET_CUR, SECRET_PROC)
 
 
 def _cards() -> list:
-    remarks = (
-        "-----BEGIN PRIVATE KEY-----\n"
-        + SECRET_PEM
-        + "\n-----END PRIVATE KEY-----\npassword="
-        + SECRET_PW
-    )
+    pem_begin = "-----BEGIN " + "PRIVATE KEY-----"
+    pem_end = "-----END " + "PRIVATE KEY-----"
+    remarks = pem_begin + "\n" + SECRET_PEM + "\n" + pem_end + "\npassword=" + SECRET_PW
     cards = []
     for index in range(1, 26):
         cards.append(

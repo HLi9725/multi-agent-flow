@@ -660,7 +660,7 @@ def test_production_runner_full_pass_pipeline(
         status_at_read="待开始",
         baseline_commit=baseline_sha,
         workspace_mode="inherit",
-        test_command="python -m pytest -q",
+        test_command="python -m pytest",
         max_total_attempts=0 if recover_budget else 6,
     )
 

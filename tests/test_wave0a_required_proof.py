@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """P0-3：必测项按收集数和执行数判定，不看退出码、前端全绿或总结文本。"""
-from scripts._lib.core.required_proof import freeze_required_proof, judge_required_proof
+from scripts._lib.core.required_proof import freeze_required_proof, judge_required_proof, parse_suite_counts
 
 
 def _frozen():
@@ -55,6 +55,51 @@ def test_zero_collected_or_executed_blocks_when_exit_code_is_zero():
             pm_summary="命令退出码是 0",
         )
         assert verdict["allowed"] is False
+
+
+def test_skipped_only_output_has_no_executed_count_and_is_blocked():
+    output = "collected 2 items\n2 skipped\n"
+    parsed = parse_suite_counts(output)
+    assert parsed["collected"] == 2
+    assert parsed["executed"] is None
+    verdict = judge_required_proof(
+        freeze_required_proof(["AC-BE"], ["pytest tests/backend"], candidate_commit="c" * 40),
+        [{
+            "command": "pytest tests/backend",
+            "exit_code": 0,
+            "collected": parsed["collected"],
+            "executed": parsed["executed"],
+            "output": output,
+        }],
+        candidate_commit="c" * 40,
+        reviewer_passed=True,
+        pm_summary="退出码是 0，前端也全绿",
+        frontend_passed=True,
+    )
+    assert verdict["allowed"] is False
+    assert any("缺少" in reason for reason in verdict["reasons"])
+
+
+def test_unparsed_output_does_not_count_as_executed():
+    output = "all good\nexit code ignored\n"
+    parsed = parse_suite_counts(output)
+    assert parsed["collected"] is None
+    assert parsed["executed"] is None
+    verdict = judge_required_proof(
+        freeze_required_proof(["AC-BE"], ["pytest tests/backend"], candidate_commit="c" * 40),
+        [{
+            "command": "pytest tests/backend",
+            "exit_code": 0,
+            "collected": None,
+            "executed": None,
+            "output": output,
+        }],
+        candidate_commit="c" * 40,
+        reviewer_passed=True,
+        pm_summary="总结文本不能代替计数",
+        frontend_passed=True,
+    )
+    assert verdict["allowed"] is False
 
 
 def test_optional_offline_skip_allows_continue_without_user_acceptance():

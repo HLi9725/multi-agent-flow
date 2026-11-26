@@ -36,8 +36,6 @@ def parse_suite_counts(output: str) -> Dict[str, Any]:
         collected = 0
     executed_parts = [counts[name] for name in ("passed", "failed", "errors") if counts[name] is not None]
     executed = sum(executed_parts) if executed_parts else None
-    if collected is None and executed:
-        collected = executed
     return {
         "collected": collected,
         "executed": executed,
@@ -89,6 +87,8 @@ def _observed(item: Mapping[str, Any]) -> Dict[str, Any]:
         "collected": collected,
         "executed": executed,
         "compile_failed": bool(item.get("compile_failed")),
+        "failed": (item.get("counts") or {}).get("failed", item.get("failed")),
+        "errors": (item.get("counts") or {}).get("errors", item.get("errors")),
     }
 
 
@@ -121,8 +121,16 @@ def judge_required_proof(
         if observed["compile_failed"] and (executed in (0, None) or collected in (0, None)):
             reasons.append(f"编译或收集失败导致目标测试未运行: {suite_id}")
             continue
-        if collected == 0 or executed == 0:
+        if collected is None or executed is None:
+            reasons.append(f"必测项缺少收集数或执行数: {suite_id}")
+            continue
+        if collected <= 0 or executed <= 0:
             reasons.append(f"必测项收集或执行为 0: {suite_id}")
+            continue
+        failed = int(observed.get("failed") or 0)
+        errors = int(observed.get("errors") or 0)
+        if failed or errors:
+            reasons.append(f"必测项存在失败: {suite_id}")
     return {
         "allowed": not reasons,
         "reasons": reasons,
