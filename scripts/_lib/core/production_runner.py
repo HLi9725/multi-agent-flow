@@ -1536,6 +1536,12 @@ class ProductionRunner:
         self._run_timing: Dict[str, Tuple[float, float]] = {}
         self._lock = threading.Lock()
         self._prerun = ParallelPrerunCoordinator()
+        self._subprocess_profile: Dict[str, Any] = {
+            "transition_task_seconds": 0.0,
+            "check_secrets_seconds": 0.0,
+            "transition_task_calls": 0,
+            "check_secrets_calls": 0,
+        }
 
     def _emit_progress(
         self,
@@ -2055,7 +2061,9 @@ class ProductionRunner:
         proof_checkpoint = self.checkpoint_store.load_checkpoint(task_id)
         if proof_checkpoint and proof_checkpoint.evidence_ids:
             cmd.extend(['--runner-evidence-id', proof_checkpoint.evidence_ids[-1]])
+        started_transition = time.monotonic()
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
+        self._note_subprocess_time("transition_task", max(0.0, time.monotonic() - started_transition))
         if proc.returncode != 0:
             return False, proc.stderr or proc.stdout
         return True, None
@@ -2257,6 +2265,8 @@ class ProductionRunner:
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ProductionRunnerError(f"Security scanner could not execute: {exc}") from exc
+        scan_duration = max(0.0, time.monotonic() - started)
+        self._note_subprocess_time("check_secrets", scan_duration)
         output = (proc.stdout or "") + (proc.stderr or "")
         if proc.returncode not in (0, 1):
             raise ProductionRunnerError(
@@ -2272,7 +2282,7 @@ class ProductionRunner:
             "passed": proc.returncode == 0,
             "output_hash": hashlib.sha256(output.encode("utf-8", errors="replace")).hexdigest(),
             "output_excerpt": self._sanitize_diagnostic(output, 4000),
-            "duration_seconds": round(time.monotonic() - started, 3),
+            "duration_seconds": round(scan_duration, 3),
         }
 
     def _finalize_builder_candidate(
@@ -2675,6 +2685,37 @@ class ProductionRunner:
             defects=defects,
             summary=json_obj["summary"],
         )
+
+    def _note_subprocess_time(self, kind: str, seconds: float) -> None:
+        """累计子进程耗时。未走 __init__ 的探测实例也不因缺字段中断扫描。"""
+        profile = getattr(self, "_subprocess_profile", None)
+        if not isinstance(profile, dict):
+            profile = {
+                "transition_task_seconds": 0.0,
+                "check_secrets_seconds": 0.0,
+                "transition_task_calls": 0,
+                "check_secrets_calls": 0,
+            }
+            self._subprocess_profile = profile
+        profile[f"{kind}_seconds"] = float(profile.get(f"{kind}_seconds") or 0.0) + max(0.0, seconds)
+        profile[f"{kind}_calls"] = int(profile.get(f"{kind}_calls") or 0) + 1
+
+    def subprocess_profile(self) -> Dict[str, Any]:
+        """返回本 Runner 实例里流转与秘密扫描子进程的实测耗时。"""
+        profile = getattr(self, "_subprocess_profile", None)
+        if not isinstance(profile, dict):
+            profile = {
+                "transition_task_seconds": 0.0,
+                "check_secrets_seconds": 0.0,
+                "transition_task_calls": 0,
+                "check_secrets_calls": 0,
+            }
+        return {
+            "transition_task_seconds": round(float(profile.get("transition_task_seconds") or 0.0), 6),
+            "check_secrets_seconds": round(float(profile.get("check_secrets_seconds") or 0.0), 6),
+            "transition_task_calls": int(profile.get("transition_task_calls") or 0),
+            "check_secrets_calls": int(profile.get("check_secrets_calls") or 0),
+        }
 
     def parallel_prerun_report(self, task_id: str) -> Dict[str, Any]:
         """返回预跑的用户等待与额外机器时间。两个数不相减。"""
