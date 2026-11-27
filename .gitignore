@@ -34,6 +34,7 @@ docs/D04-研发过程/*
 !docs/D04-研发过程/D03-操作手册/
 docs/D04-研发过程/D03-操作手册/*
 !docs/D04-研发过程/D03-操作手册/YY-Flow单角色与完整自动编排使用指南.md
+!docs/D04-研发过程/D03-操作手册/Production-Runner运行与门禁细则.md
 !docs/D02-架构设计/
 docs/D02-架构设计/*
 !docs/D02-架构设计/04-第四阶段MCP接入架构.md
