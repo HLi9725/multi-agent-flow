@@ -1,0 +1,78 @@
+# 三平台持续集成。本地只校验本文件的 YAML 语法和步骤是否对应真实脚本参数。
+# Windows、Ubuntu、macOS 的真实结果要等首次 push 之后由 GitHub Actions 产出。
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # 不安装 pytest-xdist：本工作流的 pytest 没有 -n，也不做进程并行。
+      # requests 是现有用例的导入期依赖，缺它时收集阶段会失败。
+      - name: Install test tools
+        run: python -m pip install pyyaml pytest ruff requests
+
+      # ruff 只覆盖当前基线已经通过的目录。
+      # scripts/_lib/core/orchestrator.py 有历史 F401，且 scripts/_lib/core、scripts、
+      # scripts/_lib/onboarding、scripts/_lib/boards、scripts/_lib/audit、tests 还有其他既有告警。
+      # 这些目录不在本工作流里，避免用历史问题阻断三平台流水线。
+      - name: Ruff
+        run: python -m ruff check scripts/_lib/hosts scripts/_lib/mcp scripts/_lib/connectors tests/support tests/fixtures
+
+      - name: Secret scan
+        run: python scripts/check_secrets.py
+
+      # 不读取仓库密钥。覆盖 Actions 自动注入的 GITHUB_TOKEN，避免真实沙箱用例被意外点亮。
+      # 该用例本身还要求 YY_FLOW_GITHUB_REAL_SANDBOX，默认保持跳过。
+      - name: Pytest
+        env:
+          GITHUB_TOKEN: ""
+          GH_TOKEN: ""
+        run: python -m pytest
+
+      # 预览、接入、协议自检。自检没有独立子命令，--apply 在未传 --skip-self-check 时执行。
+      # Windows 链接失败会改走 absolute_entry，和 Linux/macOS 的 symlink 不是同一路径形态，因此不在 Windows 上重复。
+      - name: Onboarding drill
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ""
+          GH_TOKEN: ""
+        run: |
+          set -euo pipefail
+          drill="$(mktemp -d)"
+          python scripts/setup_project.py \
+            --project-root "$drill" \
+            --skill-root "$GITHUB_WORKSPACE" \
+            --clients cursor,codex,antigravity \
+            --json >"$drill/preview.json"
+          python -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); assert d["ok"] is True and d["action"] == "preview" and d["verification"] == "not_run"' "$drill/preview.json"
+          python scripts/setup_project.py \
+            --project-root "$drill" \
+            --skill-root "$GITHUB_WORKSPACE" \
+            --clients cursor,codex,antigravity \
+            --apply \
+            --json >"$drill/apply.json"
+          python -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); assert d["ok"] is True and d["action"] == "apply" and d["verification"] == "protocol_self_check"' "$drill/apply.json"
+          python scripts/setup_project.py \
+            --project-root "$drill" \
+            --skill-root "$GITHUB_WORKSPACE" \
+            --diagnose \
+            --json >"$drill/diagnose.json"
+          python -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); assert d["ok"] is True and d["action"] == "diagnose" and d["complete"] is True and d["verification"] == "protocol_self_check"' "$drill/diagnose.json"
