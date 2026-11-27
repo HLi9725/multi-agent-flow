@@ -54,6 +54,7 @@ from .evidence_store import EvidenceStore
 from .orchestrator import (
     Orchestrator,
 )
+from .parallel_prerun import ParallelPrerunCoordinator
 from .runner_checkpoint_store import RunnerCheckpointStore, _validate_task_id
 from .runner_schema import (
     QA_JSON_SCHEMA,
@@ -1227,6 +1228,7 @@ def _execution_options_from_spec(spec: TaskExecutionSpec) -> Dict[str, Any]:
         "cursor_model": spec.cursor_model,
         "cursor_api_key_env": spec.cursor_api_key_env,
         "cursor_runtime": spec.cursor_runtime,
+        "parallel_prerun": bool(spec.parallel_prerun),
     }
     if spec.workflow_policy_payload:
         payload = dict(spec.workflow_policy_payload)
@@ -1533,6 +1535,7 @@ class ProductionRunner:
         self._active_handles: Dict[str, AgentHandle] = {}
         self._run_timing: Dict[str, Tuple[float, float]] = {}
         self._lock = threading.Lock()
+        self._prerun = ParallelPrerunCoordinator()
 
     def _emit_progress(
         self,
@@ -2673,6 +2676,42 @@ class ProductionRunner:
             summary=json_obj["summary"],
         )
 
+    def parallel_prerun_report(self, task_id: str) -> Dict[str, Any]:
+        """返回预跑的用户等待与额外机器时间。两个数不相减。"""
+        return self._prerun.report(task_id)
+
+    def _prerun_ledger_root(self) -> str:
+        if self.evidence_store is not None:
+            parent = os.path.dirname(self.evidence_store.root_dir)
+        else:
+            parent = os.path.join(os.getcwd(), "user_data")
+        return os.path.join(parent, "runner_prerun")
+
+    def _start_parallel_prerun(
+        self,
+        spec: TaskExecutionSpec,
+        task_id: str,
+        candidate_commit: str,
+        worktree_dir: str,
+    ) -> None:
+        if not spec.parallel_prerun or not candidate_commit:
+            return
+        commands = effective_controlled_commands(
+            spec.test_commands,
+            spec.baseline_commit,
+            candidate_commit,
+            spec.test_command or "",
+        )
+        self._prerun.begin(
+            task_id=task_id,
+            candidate_commit=candidate_commit,
+            commands=commands,
+            source_worktree=worktree_dir,
+            baseline_commit=spec.baseline_commit,
+            ledger_root=self._prerun_ledger_root(),
+            cancel_check=lambda: self._is_cancellation_requested(task_id),
+        )
+
     def start(
         self,
         spec: TaskExecutionSpec,
@@ -3633,6 +3672,8 @@ class ProductionRunner:
                 # Retry budgets apply to one immutable candidate. A Builder
                 # repair creates a new candidate and starts fresh verification.
                 if candidate_commit != previous_candidate_commit:
+                    if previous_candidate_commit:
+                        self._prerun.invalidate(task_id, previous_candidate_commit, "candidate_changed")
                     candidate_generation += 1
                     review_cycle = 0
                     qa_cycle = 0
@@ -3917,6 +3958,7 @@ class ProductionRunner:
                     updated_at=time.time(),
                 )
                 self.checkpoint_store.save_checkpoint(checkpoint)
+                self._start_parallel_prerun(spec, task_id, candidate_commit, worktree_dir)
 
                 try:
                     reviewer_diff_bundle = self._build_reviewer_diff_bundle(
@@ -4250,6 +4292,9 @@ class ProductionRunner:
                     skip_builder = True
                     skip_reviewer = False
                     continue
+                self._prerun.note_reviewer_finished(task_id, candidate_commit)
+                if review_output.decision != "PASS":
+                    self._prerun.invalidate(task_id, candidate_commit, "reviewer_reject")
                 self._emit_progress(
                     task_id=task_id,
                     state=RunnerState.REVIEWING.value,
@@ -4606,9 +4651,36 @@ class ProductionRunner:
             # avoids duplicate test runs and prevents Antigravity CLI from trying
             # to open an interactive permission prompt in stream-json mode. QA
             # receives bounded, masked executable evidence and remains read-only.
+            prerun_bundle = None
+            if spec.parallel_prerun:
+                prerun_bundle = self._prerun.take_for_qa(
+                    task_id,
+                    candidate_commit,
+                    tuple(test_commands),
+                    timeout_seconds=max(0.1, qa_stage_deadline - time.monotonic()),
+                )
             qa_cache_key = (candidate_commit, tuple(test_commands))
-            cached_qa_evidence = qa_test_cache.get(qa_cache_key)
-            if cached_qa_evidence is not None:
+            cached_qa_evidence = None if prerun_bundle is not None else qa_test_cache.get(qa_cache_key)
+            if prerun_bundle is not None:
+                command_results = [dict(item) for item in prerun_bundle["command_results"]]
+                qa_command_evidence = [dict(item) for item in prerun_bundle["evidence"]]
+                qa_test_cache[qa_cache_key] = (
+                    [dict(item) for item in command_results],
+                    [dict(item) for item in qa_command_evidence],
+                )
+                self._emit_progress(
+                    task_id=task_id,
+                    state=RunnerState.QA_TESTING.value,
+                    role="RUNNER",
+                    event="qa_prerun_reused" if prerun_bundle.get("reusable") else "qa_prerun_unusable",
+                    message=(
+                        f"Using bound prerun evidence for candidate {candidate_commit}"
+                        if prerun_bundle.get("reusable")
+                        else f"Prerun evidence for candidate {candidate_commit} is {prerun_bundle.get('status')}"
+                    ),
+                    candidate_commit=candidate_commit,
+                )
+            elif cached_qa_evidence is not None:
                 command_results = [dict(item) for item in cached_qa_evidence[0]]
                 qa_command_evidence = [dict(item) for item in cached_qa_evidence[1]]
                 self._emit_progress(
@@ -5442,6 +5514,10 @@ class ProductionRunner:
                     "review_cycles": review_cycle,
                     "qa_cycles": qa_cycle,
                     "candidate_commit": candidate_commit,
+                    **(
+                        {"parallel_prerun": self._prerun.report(task_id)}
+                        if spec.parallel_prerun else {}
+                    ),
                 },
             )
 
@@ -6467,6 +6543,8 @@ class ProductionRunner:
                 candidate_commit=ckpt.candidate_commit,
                 message=f"Checkpoint state '{ckpt.state}' cannot be cancelled.",
             )
+
+        self._prerun.request_cancel(task_id)
 
         # 1. 取消活动的代理句柄与 Host 进程
         active_handle = None

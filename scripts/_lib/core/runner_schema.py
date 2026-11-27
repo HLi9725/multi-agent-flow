@@ -6,11 +6,10 @@ scripts/_lib/core/runner_schema.py
 from dataclasses import dataclass, field
 from enum import Enum
 import hashlib
-import json
 import math
 import re
 import time
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 
 def _freeze_runner_value(val: Any) -> Any:
@@ -328,6 +327,7 @@ class TaskExecutionSpec:
     workflow_profile: Optional[str] = None
     workflow_policy_payload: Optional[Mapping[str, Any]] = None
     workflow_downgrade_authorization: Optional[str] = None
+    parallel_prerun: bool = False
 
     def __post_init__(self):
         if not self.task_id:
@@ -416,6 +416,7 @@ class TaskExecutionSpec:
             "allow_release": self.allow_release,
             "workflow_profile": self.workflow_profile,
             "workflow_downgrade_authorization": self.workflow_downgrade_authorization,
+            "parallel_prerun": self.parallel_prerun,
         }
 
 

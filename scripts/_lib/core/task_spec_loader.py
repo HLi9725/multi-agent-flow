@@ -10,7 +10,6 @@ scripts/_lib/core/task_spec_loader.py
   5. 构造不可变的 TaskExecutionSpec 实体。
 """
 import hashlib
-import json
 import os
 import re
 import subprocess
@@ -464,6 +463,7 @@ def load_task_execution_spec(
             str(ov.get("workflow_downgrade_authorization")).strip()
             if ov.get("workflow_downgrade_authorization") else None
         ),
+        parallel_prerun=ov.get("parallel_prerun") is True,
     )
     return spec
 
