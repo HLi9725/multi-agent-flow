@@ -1,3 +1,14 @@
+"""兼容维护期编排器。
+
+本模块保留既有编排会话与状态机，只给尚未迁走的调用方使用。
+不要删除，也不要把这里的流程折回 Production Runner。
+
+仍在调用：
+- scripts/_lib/core/__init__.py
+- scripts/run_phase2_live_e2e.py
+
+这两个调用方被等价覆盖、并确认不再依赖本模块之前，不得下线。
+"""
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 import hashlib

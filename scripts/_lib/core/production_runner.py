@@ -47,9 +47,6 @@ from .evidence_schema import (
     EvidenceType,
 )
 from .evidence_store import EvidenceStore
-from .orchestrator import (
-    Orchestrator,
-)
 from .parallel_prerun import ParallelPrerunCoordinator
 from .runner_checkpoint_store import RunnerCheckpointStore, _validate_task_id
 from .runner_schema import (
@@ -988,13 +985,6 @@ class ProductionRunner:
         if self.evidence_gate is None:
             self.evidence_gate = EvidenceGate(store=self.evidence_store, project_root=project_root)
 
-        orchestrator = Orchestrator(
-            registry=self.registry,
-            evidence_store=self.evidence_store,
-            evidence_gate=self.evidence_gate,
-            project_root=project_root,
-        )
-
         worktree_dir = project_root
         worktree_branch = spec.baseline_branch
         if spec.workspace_mode == "branch":
@@ -1073,9 +1063,6 @@ class ProductionRunner:
                 task_id,
                 message=pause_message,
             )
-        orchestrator.workflow_policy = (
-            dict(spec.workflow_policy_payload) if spec.workflow_policy_payload else None
-        )
         self._emit_progress(
             task_id=task_id,
             state=RunnerState.WORKTREE_READY.value,
