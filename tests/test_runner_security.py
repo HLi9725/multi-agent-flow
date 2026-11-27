@@ -64,6 +64,33 @@ def test_protocol_defects_are_distinct_from_business_defects():
     assert not _has_protocol_defect(qa_command_failure, QA_PROTOCOL_DEFECT_SUFFIXES)
 
 
+def test_reviewer_reject_without_defects_is_retryable_protocol_error():
+    runner = ProductionRunner.__new__(ProductionRunner)
+    raw = json.dumps({
+        "task_id": "T0077",
+        "baseline_commit": "a" * 40,
+        "candidate_commit": "b" * 40,
+        "session_id": "sess_r_1",
+        "review_request_id": "rev_req_1",
+        "decision": "REJECT",
+        "defects": [],
+        "summary": "rejected without defects",
+    })
+    parsed = runner._parse_reviewer_structured_json(
+        raw_output=raw,
+        task_id="T0077",
+        baseline_commit="a" * 40,
+        candidate_commit="b" * 40,
+        session_id="sess_r_1",
+        invocation_id="inv_r_1",
+        review_request_id="rev_req_1",
+    )
+    assert parsed.decision == "REJECT"
+    assert parsed.defects
+    assert parsed.defects[0]["defect_id"].endswith("INVALID-REJECT")
+    assert _has_protocol_defect(parsed.defects, REVIEWER_PROTOCOL_DEFECT_SUFFIXES)
+
+
 def test_qa_subprocess_environment_removes_host_credentials(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "secret-value")
     monkeypatch.setenv("HTTPS_PROXY", "http://credential@example.invalid")
@@ -620,7 +647,7 @@ def test_qa_test_command_security_and_path_boundary_validation(tmp_path, monkeyp
     npm_executable = trusted_tools / ("npm.cmd" if sys.platform == "win32" else "npm")
     npm_executable.write_text("", encoding="utf-8")
     monkeypatch.setattr(
-        "scripts._lib.core.production_runner.shutil.which",
+        "scripts._lib.core.runner_commands.shutil.which",
         lambda command: str(npm_executable) if command == "npm" else None,
     )
     ok, err, args = _validate_qa_test_command("npm run build", worktree_dir)
@@ -661,7 +688,7 @@ def test_qa_test_command_security_and_path_boundary_validation(tmp_path, monkeyp
     assert ok is False
     assert "bare allowlisted command" in err
 
-    monkeypatch.setattr("scripts._lib.core.production_runner.shutil.which", lambda command: None)
+    monkeypatch.setattr("scripts._lib.core.runner_commands.shutil.which", lambda command: None)
     ok, err, _ = _validate_qa_test_command("npm test", worktree_dir)
     assert ok is False
     assert err.startswith("[INFRA_TOOL_MISSING]")
@@ -669,7 +696,7 @@ def test_qa_test_command_security_and_path_boundary_validation(tmp_path, monkeyp
     workspace_npm = tmp_path / "worktree" / ("npm.cmd" if sys.platform == "win32" else "npm")
     workspace_npm.write_text("", encoding="utf-8")
     monkeypatch.setattr(
-        "scripts._lib.core.production_runner.shutil.which",
+        "scripts._lib.core.runner_commands.shutil.which",
         lambda command: str(workspace_npm),
     )
     ok, err, _ = _validate_qa_test_command("npm test", worktree_dir)
@@ -677,7 +704,7 @@ def test_qa_test_command_security_and_path_boundary_validation(tmp_path, monkeyp
     assert "resolves inside the candidate workspace" in err
 
     monkeypatch.setattr(
-        "scripts._lib.core.production_runner.shutil.which",
+        "scripts._lib.core.runner_commands.shutil.which",
         lambda command: str(npm_executable) if command in {"npm", "npx"} else None,
     )
     ok, err, _ = _validate_qa_test_command("npm test --prefix=../outside", worktree_dir)

@@ -9,15 +9,12 @@ import hashlib
 import json
 import os
 import re
-import shlex
-import shutil
 import subprocess
 import sys
 import threading
 import time
 import uuid
-import copy
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from ... import paths
@@ -77,46 +74,41 @@ from .worktree_schema import WorktreeRequest
 from ..hosts.antigravity_adapter import AntigravityAdapter, create_antigravity_manifest
 from ..hosts.codex_cli_adapter import CodexCliAdapter, create_codex_cli_manifest
 
-
-ALLOWED_TEST_BINARIES = {
-    "pytest", "pytest.exe",
-    "python", "python.exe", "python3", "python3.exe", "py", "py.exe",
-    "npm", "npm.cmd", "npm.exe",
-    "npx", "npx.cmd", "npx.exe",
-    "cargo", "cargo.exe",
-    "go", "go.exe",
-}
-
-FORBIDDEN_SHELL_TOKENS = {
-    "|", "&", ";", ">", "<", "`", "$", "\n", "\r", "&&", "||", ";;",
-}
-
-FORBIDDEN_DANGEROUS_COMMANDS = {
-    "rm", "del", "rmdir", "rd", "format", "shutdown", "curl", "wget",
-    "nc", "netcat", "bash", "sh", "powershell", "powershell.exe", "cmd", "cmd.exe",
-}
-
-# Named npm test scripts are common for environment-specific suites
-# (test:mysql, test:integration:mysql).  Keep the namespace narrow: every
-# segment must be an identifier and the root must be exactly ``test``.
-# This intentionally excludes lifecycle siblings (pretest/posttest) and
-# unrelated scripts such as migrate/deploy.
-NPM_TEST_SCRIPT_PATTERN = re.compile(
-    r"^test(?::[A-Za-z0-9][A-Za-z0-9._-]*)+$"
+from . import runner_parsers as _runner_parsers
+from .runner_commands import (
+    ALLOWED_TEST_BINARIES as ALLOWED_TEST_BINARIES,
+    FORBIDDEN_DANGEROUS_COMMANDS as FORBIDDEN_DANGEROUS_COMMANDS,
+    FORBIDDEN_SHELL_TOKENS as FORBIDDEN_SHELL_TOKENS,
+    NPM_TEST_SCRIPT_PATTERN as NPM_TEST_SCRIPT_PATTERN,
+    SENSITIVE_QA_ENV_NAME_PARTS as SENSITIVE_QA_ENV_NAME_PARTS,
+    _NON_RETRYABLE_HOST_FAILURE_PATTERN as _NON_RETRYABLE_HOST_FAILURE_PATTERN,
+    _TRANSIENT_HOST_FAILURE_PATTERNS as _TRANSIENT_HOST_FAILURE_PATTERNS,
+    _build_qa_subprocess_env,
+    _compact_test_diagnostics,
+    _derive_command_failure_defects,
+    _is_known_test_infrastructure_failure,
+    _is_repairable_test_failure,
+    _summarize_qa_command_output,
+    _transient_host_failure_kind,
+    _validate_qa_test_command,
+)
+from .runner_parsers import (
+    QA_MODEL_FIELDS as QA_MODEL_FIELDS,
+    QA_MODEL_JSON_SCHEMA,
+    QA_PROTOCOL_DEFECT_SUFFIXES,
+    REVIEWER_PROTOCOL_DEFECT_SUFFIXES,
+    _extract_embedded_json_object,
+    _has_protocol_defect,
+    _normalize_known_qa_legacy_shape as _normalize_known_qa_legacy_shape,
+    _parse_qa_structured_json as _parse_qa_structured_json,
+    _parse_reviewer_structured_json as _parse_reviewer_structured_json,
+    _qa_semantic_fingerprint as _qa_semantic_fingerprint,
+    _unique_json_pairs as _unique_json_pairs,
+    _validate_qa_schema_builtin as _validate_qa_schema_builtin,
+    _validate_reviewer_schema_builtin as _validate_reviewer_schema_builtin,
 )
 
-_TRANSIENT_HOST_FAILURE_PATTERNS = (
-    ("CAPACITY", re.compile(r"\b503\b|service unavailable|(?:\bunavailable\b).*(?:capacity|temporar|server)|no capacity available", re.I)),
-    ("RATE_LIMIT", re.compile(r"(?:\b429\b|rate[ -]?limit|too many requests|resource_exhausted)", re.I)),
-    ("BAD_GATEWAY", re.compile(r"\b502\b|bad gateway", re.I)),
-    ("GATEWAY_TIMEOUT", re.compile(r"\b504\b|gateway timeout", re.I)),
-    ("TRANSIENT_NETWORK", re.compile(r"connection (?:reset|aborted)|temporar(?:y|ily) unavailable|i/o timeout|Reconnecting\.{3}\s*\d+/\d+\s*\((?:request timed out|stream disconnected before completion:)", re.I)),
-)
-_NON_RETRYABLE_HOST_FAILURE_PATTERN = re.compile(
-    r"permission|denied_actions|access denied|unauthori[sz]ed|forbidden|authentication|"
-    r"invalid argument|model .*not found|context length|billing|quota (?:exhausted|exceeded)",
-    re.I,
-)
+
 _RUNNER_CONTROL_PATHSPECS = (
     ".",
     ":(exclude,glob)user_data/board.json*",
@@ -149,27 +141,6 @@ def _builder_candidate_status(worktree_dir: str) -> str:
     ).rstrip("\r\n")
 
 
-def _transient_host_failure_kind(value: Any) -> Optional[str]:
-    """Classify only explicit, retry-safe host/service failures.
-
-    Protocol, permission, authentication, quota, and business failures are
-    intentionally excluded.  A bounded retry must never turn a semantic
-    failure into a silent success path.
-    """
-    if isinstance(value, AgentResult):
-        if value.status == AgentStatus.SUCCESS:
-            return None
-        text = "\n".join(filter(None, (value.error_message, value.output)))
-    else:
-        text = str(value or "")
-    if not text or _NON_RETRYABLE_HOST_FAILURE_PATTERN.search(text):
-        return None
-    for kind, pattern in _TRANSIENT_HOST_FAILURE_PATTERNS:
-        if pattern.search(text):
-            return kind
-    return None
-
-
 def _interrupted_builder_recovery_eligible(checkpoint: RunnerCheckpoint) -> bool:
     """Prove that dirty files can belong to an interrupted Builder host turn."""
     if checkpoint.current_role != "BUILDER":
@@ -200,424 +171,6 @@ def _plain_metadata_value(value: Any) -> Any:
         return [_plain_metadata_value(item) for item in value]
     return value
 
-REVIEWER_PROTOCOL_DEFECT_SUFFIXES = (
-    "SCHEMA-VIOLATION",
-    "IDENTITY-MISMATCH",
-    "INVALID-PASS",
-)
-
-QA_PROTOCOL_DEFECT_SUFFIXES = (
-    "QA-SCHEMA-VIOLATION",
-    "QA-IDENTITY-MISMATCH",
-    "QA-INVALID-PASS",
-    "QA-INVALID-FAIL",
-    "QA-PROTOCOL-SEMANTIC-CONFLICT",
-)
-
-SENSITIVE_QA_ENV_NAME_PARTS = (
-    "TOKEN",
-    "SECRET",
-    "PASSWORD",
-    "PASSWD",
-    "CREDENTIAL",
-    "AUTH",
-    "COOKIE",
-    "API_KEY",
-    "ACCESS_KEY",
-    "PRIVATE_KEY",
-    "PROXY",
-)
-
-# The model owns judgments, not invocation identities or command observations.
-# Evidence retains the full internal QA_JSON_SCHEMA; only the managed wire
-# contract is smaller. Standalone adapters are unchanged.
-QA_MODEL_FIELDS = (
-    "decision", "acceptance_coverage", "negative_scenarios",
-    "uncovered_risks", "defects", "summary",
-)
-QA_MODEL_JSON_SCHEMA = {
-    "$schema": QA_JSON_SCHEMA["$schema"],
-    "title": "ManagedQAAssessment",
-    "type": "object",
-    "required": list(QA_MODEL_FIELDS),
-    "properties": {key: copy.deepcopy(QA_JSON_SCHEMA["properties"][key]) for key in QA_MODEL_FIELDS},
-    "additionalProperties": False,
-}
-QA_MODEL_JSON_SCHEMA["properties"]["summary"]["maxLength"] = 400
-for _field in ("acceptance_coverage", "negative_scenarios"):
-    QA_MODEL_JSON_SCHEMA["properties"][_field]["items"]["properties"]["evidence"]["maxLength"] = 600
-
-
-def _unique_json_pairs(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("Duplicate JSON key")
-        result[key] = value
-    return result
-
-
-def _has_protocol_defect(defects: Sequence[Mapping[str, Any]], suffixes: Sequence[str]) -> bool:
-    """Return true only for host/schema failures that cannot be fixed in business code."""
-    return any(
-        str(item.get("defect_id", "")).endswith(tuple(suffixes))
-        for item in defects
-    )
-
-
-def _extract_embedded_json_object(raw_output: str, required_fields: Sequence[str]) -> Optional[Dict[str, Any]]:
-    """Extract one terminal report without mistaking nested objects for reports.
-
-    A managed host may wrap the final object in prose or repeat the same final
-    response.  Nested criterion/defect objects are not terminal reports.  Two
-    distinct terminal reports are ambiguous and therefore fail closed.
-    """
-    cleaned = raw_output.strip()
-    if not cleaned:
-        return None
-    if cleaned.startswith("{") and cleaned.endswith("}"):
-        try:
-            value = json.loads(cleaned, object_pairs_hook=_unique_json_pairs)
-            if isinstance(value, dict):
-                return value
-        except Exception:
-            pass
-
-    candidates: List[Dict[str, Any]] = []
-
-    # A stream-json host can emit progress text followed by an unfenced final
-    # object. Decode object boundaries, but retain only report-shaped objects;
-    # nested coverage/defect objects do not contain a verdict marker.
-    decoder = json.JSONDecoder(object_pairs_hook=_unique_json_pairs)
-    scan_text = raw_output[-1_000_000:]
-    index = 0
-    while index < len(scan_text):
-        index = scan_text.find("{", index)
-        if index < 0:
-            break
-        try:
-            value, end = decoder.raw_decode(scan_text, index)
-        except ValueError as exc:
-            if str(exc) == "Duplicate JSON key":
-                return None
-            index += 1
-            continue
-        except Exception:
-            index += 1
-            continue
-        index = end
-        if isinstance(value, dict):
-            candidates.append(value)
-
-    expected = set(required_fields)
-    report_markers = {
-        "decision", "verdict", "status", "acceptance_coverage", "acceptance_criteria",
-        "acceptance_matrix", "criteria", "review_request_id", "qa_request_id",
-    }
-    report_candidates = [
-        candidate for candidate in candidates
-        if set(candidate) == expected or report_markers.intersection(candidate)
-    ]
-    unique: Dict[str, Dict[str, Any]] = {}
-    for candidate in report_candidates:
-        canonical = json.dumps(candidate, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        unique[canonical] = candidate
-
-    return next(iter(unique.values())) if len(unique) == 1 else None
-
-
-def _normalize_known_qa_legacy_shape(
-    data: Mapping[str, Any],
-    *,
-    task_id: str,
-    baseline_commit: str,
-    candidate_commit: str,
-    session_id: str,
-    qa_request_id: str,
-    acceptance_criteria_hash: str,
-    runner_command_results: Sequence[Mapping[str, Any]] = (),
-) -> Optional[Dict[str, Any]]:
-    """Normalize bounded, observed Antigravity QA response aliases.
-
-    Antigravity's structured-output layer has emitted two non-canonical but
-    semantically complete shapes in production, including ``criteria``. This
-    adapter accepts only explicit aliases, never arbitrary prose. Any
-    identity supplied by the host is retained so the normal mismatch guard can
-    reject tampering; omitted identities are filled from the trusted Runner
-    invocation context.
-    """
-    allowed = set(QA_JSON_SCHEMA["required"]) | {
-        "verdict", "status", "acceptance_criteria", "acceptance_matrix", "criteria", "commands",
-    }
-    if set(data) - allowed:
-        return None
-    decisions = [data[key].upper() for key in ("decision", "verdict", "status")
-                 if key in data and isinstance(data[key], str)]
-    if not decisions or len(set(decisions)) != 1:
-        return None
-    decision = decisions[0]
-    if decision not in ("PASS", "FAIL"):
-        return None
-
-    coverage_keys = [key for key in (
-        "acceptance_coverage", "acceptance_criteria", "acceptance_matrix", "criteria"
-    ) if key in data]
-    if not coverage_keys:
-        return None
-    if "commands" in data and "test_commands" in data and data["commands"] != data["test_commands"]:
-        return None
-    raw_test_commands = data.get("test_commands", data.get("commands", []))
-    if not isinstance(raw_test_commands, list):
-        return None
-    if not isinstance(data.get("summary"), str):
-        return None
-
-    normalized_coverages: List[List[Dict[str, Any]]] = []
-    for key in coverage_keys:
-        raw_coverage = data.get(key)
-        if not isinstance(raw_coverage, list):
-            return None
-        normalized: List[Dict[str, Any]] = []
-        for item in raw_coverage:
-            if not isinstance(item, Mapping):
-                return None
-            for aliases in (("criterion_id", "id"), ("status", "decision"), ("evidence", "proof")):
-                values = [item[key] for key in aliases if key in item]
-                if any(not isinstance(value, str) for value in values) or len(set(values)) > 1:
-                    return None
-            if set(item) - {"criterion_id", "id", "status", "decision", "evidence", "proof", "text"}:
-                return None
-            normalized.append({
-                "criterion_id": str(item.get("criterion_id") or item.get("id") or ""),
-                "status": str(item.get("status") or item.get("decision") or "").upper(),
-                "evidence": str(item.get("evidence") or item.get("proof") or ""),
-            })
-        normalized_coverages.append(normalized)
-    coverage = normalized_coverages[0]
-    if any(item != coverage for item in normalized_coverages[1:]):
-        return None
-
-    trusted_commands = {
-        str(item.get("command") or ""): item for item in runner_command_results
-        if isinstance(item, Mapping) and str(item.get("command") or "")
-    }
-    reported_commands: List[Dict[str, Any]] = []
-    for item in raw_test_commands:
-        if not isinstance(item, Mapping):
-            return None
-        exit_code = item.get("exit_code")
-        if type(exit_code) is not int:
-            return None
-        command = str(item.get("command") or "")
-        trusted = trusted_commands.get(command, {})
-        if trusted and "output_hash" in item and item["output_hash"] != trusted.get("output_hash"):
-            return None
-        reported_commands.append({
-            "command": command,
-            "exit_code": exit_code,
-            "summary": str(
-                item.get("summary")
-                or trusted.get("summary")
-                or f"Runner observed exit code {trusted.get('exit_code', exit_code)}"
-            ),
-        })
-    if trusted_commands:
-        reported_by_command = {item["command"]: item for item in reported_commands}
-        if len(reported_by_command) != len(reported_commands):
-            return None
-        if reported_commands and set(reported_by_command) != set(trusted_commands):
-            return None
-        for command, item in reported_by_command.items():
-            if item["exit_code"] != trusted_commands[command].get("exit_code"):
-                return None
-        command_reports = [{
-            "command": command,
-            "exit_code": trusted.get("exit_code"),
-            "summary": str(trusted.get("summary") or f"Runner observed exit code {trusted.get('exit_code')}"),
-        } for command, trusted in trusted_commands.items()]
-    else:
-        command_reports = reported_commands
-
-    negative_scenarios: List[Dict[str, Any]] = []
-    raw_negative_scenarios = data.get("negative_scenarios", [])
-    if not isinstance(raw_negative_scenarios, list):
-        return None
-    for item in raw_negative_scenarios:
-        if isinstance(item, str):
-            # A scenario name is not proof that the scenario executed or
-            # passed. Require an explicit status and evidence instead of
-            # manufacturing semantic PASS evidence from prose.
-            return None
-        elif isinstance(item, Mapping):
-            allowed_negative = {"name", "scenario", "status", "verdict", "evidence", "observed_behavior", "criterion_id", "target"}
-            if set(item) - allowed_negative:
-                return None
-            for aliases in (("name", "scenario"), ("status", "verdict"), ("evidence", "observed_behavior")):
-                values = [item[key] for key in aliases if key in item]
-                if any(not isinstance(value, str) for value in values) or len(set(values)) > 1:
-                    return None
-            status = str(item.get("status") or item.get("verdict") or "").upper()
-            evidence = str(item.get("evidence") or item.get("observed_behavior") or "")
-            if status not in ("PASS", "FAIL") or not evidence.strip():
-                return None
-            negative_scenarios.append({
-                "name": str(item.get("name") or item.get("scenario") or ""),
-                "status": status,
-                "evidence": evidence,
-            })
-        else:
-            return None
-
-    raw_defects = data.get("defects", [])
-    if not isinstance(raw_defects, list) or any(not isinstance(item, Mapping) for item in raw_defects):
-        return None
-    defects = [dict(item) for item in raw_defects]
-    if decision == "FAIL" and not defects:
-        for item in coverage:
-            if item["status"] == "FAIL":
-                criterion = re.sub(r"[^A-Za-z0-9_-]+", "-", item["criterion_id"]).strip("-") or "CRITERION"
-                defects.append({
-                    "defect_id": f"DEF-{task_id}-QA-{criterion}",
-                    "severity": "P1",
-                    "description": item["evidence"],
-                })
-        for index, item in enumerate(negative_scenarios, start=1):
-            if item["status"] == "FAIL":
-                defects.append({
-                    "defect_id": f"DEF-{task_id}-QA-NEGATIVE-{index}",
-                    "severity": "P1",
-                    "description": f"{item['name']}: {item['evidence']}",
-                })
-        if not defects:
-            risks = [str(item) for item in data.get("uncovered_risks", []) if str(item).strip()]
-            defects.extend({
-                "defect_id": f"DEF-{task_id}-QA-RISK-{index}",
-                "severity": "P2",
-                "description": risk,
-            } for index, risk in enumerate(risks, start=1))
-        if not defects:
-            defects.append({
-                "defect_id": f"DEF-{task_id}-QA-SEMANTIC-FAIL",
-                "severity": "P1",
-                "description": str(data.get("summary") or "QA returned FAIL."),
-            })
-
-    raw_risks = data.get("uncovered_risks", [])
-    if not isinstance(raw_risks, list) or any(not isinstance(item, str) for item in raw_risks):
-        return None
-
-    return {
-        "task_id": data.get("task_id", task_id),
-        "baseline_commit": data.get("baseline_commit", baseline_commit),
-        "candidate_commit": data.get("candidate_commit", candidate_commit),
-        "session_id": data.get("session_id", session_id),
-        "qa_request_id": data.get("qa_request_id", qa_request_id),
-        "acceptance_criteria_hash": data.get("acceptance_criteria_hash", acceptance_criteria_hash),
-        "decision": decision,
-        "acceptance_coverage": coverage,
-        "test_commands": command_reports,
-        "negative_scenarios": negative_scenarios,
-        "uncovered_risks": [str(item) for item in raw_risks],
-        "defects": defects,
-        "summary": str(data.get("summary") or ""),
-    }
-
-
-def _qa_semantic_fingerprint(raw_output: str) -> Optional[str]:
-    """Fingerprint model-owned QA semantics across protocol-only retries."""
-    data = _extract_embedded_json_object(raw_output, QA_JSON_SCHEMA["required"])
-    if not isinstance(data, Mapping):
-        return None
-    decision = str(data.get("decision") or data.get("verdict") or data.get("status") or "").upper()
-    if decision not in ("PASS", "FAIL"):
-        return None
-    coverage = None
-    for key in ("acceptance_coverage", "acceptance_criteria", "acceptance_matrix", "criteria"):
-        if key in data:
-            coverage = data.get(key)
-            break
-    coverage_semantics = []
-    if isinstance(coverage, list):
-        for item in coverage:
-            if isinstance(item, Mapping):
-                coverage_semantics.append({
-                    "criterion_id": item.get("criterion_id") or item.get("id"),
-                    "status": str(item.get("status") or item.get("decision") or "").upper(),
-                    "evidence": item.get("evidence") or item.get("proof"),
-                })
-    negative_semantics = []
-    for item in data.get("negative_scenarios", []) if isinstance(data.get("negative_scenarios", []), list) else []:
-        if isinstance(item, Mapping):
-            negative_semantics.append({
-                "name": item.get("name") or item.get("scenario"),
-                "status": str(item.get("status") or item.get("verdict") or "").upper(),
-                "evidence": item.get("evidence") or item.get("observed_behavior"),
-            })
-        elif isinstance(item, str):
-            negative_semantics.append({"name": item, "status": ""})
-    defect_semantics = []
-    for item in data.get("defects", []) if isinstance(data.get("defects", []), list) else []:
-        if isinstance(item, Mapping):
-            defect_semantics.append({
-                "defect_id": item.get("defect_id"),
-                "severity": item.get("severity"),
-                "description": item.get("description"),
-            })
-    semantic = {
-        "decision": decision,
-        "coverage": coverage_semantics,
-        "negative_scenarios": negative_semantics,
-        "uncovered_risks": data.get("uncovered_risks"),
-        "defects": defect_semantics,
-    }
-    for key in ("coverage", "negative_scenarios", "defects", "uncovered_risks"):
-        if isinstance(semantic[key], list):
-            semantic[key] = sorted(semantic[key], key=lambda item: json.dumps(item, sort_keys=True))
-    return hashlib.sha256(
-        json.dumps(semantic, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
-    ).hexdigest()
-
-
-def _is_repairable_test_failure(command: str, exit_code: int, output: str) -> bool:
-    if exit_code in (0, 124):
-        return False
-    if re.search(r"(?i)ModuleNotFoundError|command not found|is not recognized as|No module named|ImportError while loading", output):
-        return False
-    if command.startswith("git diff --check "):
-        return bool(re.search(r"trailing whitespace|space before tab|new blank line at EOF|leftover conflict marker", output, re.I))
-    return bool(re.search(r"(?im)(?:^FAILED\s+\S+|\b[1-9]\d* failed\b|^not ok\s+\d+|^# fail [1-9])", output))
-
-
-def _is_known_test_infrastructure_failure(exit_code: int, output: str) -> bool:
-    """Return true only for deterministic host/tooling failures.
-
-    Test setup/teardown exceptions, database schema errors, compilation errors,
-    and unknown non-zero exits are deliberately *not* infrastructure failures:
-    semantic QA must see their evidence and can return them to Builder.  This
-    avoids turning ordinary candidate defects into recurring human pauses.
-    """
-    if exit_code == 124:
-        return True
-    hard_infrastructure_patterns = (
-        r"Runner command exception:\s*(?:FileNotFoundError|PermissionError|OSError)",
-        r"(?:command not found|is not recognized as (?:the name of )?(?:a cmdlet|an internal or external command))",
-        r"(?:No module named pytest|ModuleNotFoundError:\s*No module named ['\"]pytest['\"])",
-        r"(?:No space left on device|disk quota exceeded|out of memory|cannot allocate memory)",
-    )
-    if any(re.search(pattern, output, re.I) for pattern in hard_infrastructure_patterns):
-        return True
-    # Network/authentication text emitted *inside* a named test is evidence for
-    # semantic QA: it may be the behavior under test or a candidate config bug.
-    if re.search(r"(?im)^(?:FAILED|ERROR)\s+\S+", output):
-        return False
-    external_service_patterns = (
-        r"(?:connection refused|connection timed out|connectex:|temporary failure in name resolution|"
-        r"name or service not known|could not translate host name|server has gone away)",
-        r"(?:Access denied for user|authentication failed|password authentication failed)",
-        r"(?:certificate verify failed|TLS handshake timeout)",
-    )
-    return any(re.search(pattern, output, re.I) for pattern in external_service_patterns)
-
 
 def _is_empty_host_completion(result: AgentResult) -> bool:
     """Detect a successful host turn that produced neither prose nor useful work events."""
@@ -627,137 +180,6 @@ def _is_empty_host_completion(result: AgentResult) -> bool:
         if isinstance(item, Mapping) and "output_empty" in item:
             return bool(item.get("output_empty"))
     return not str(result.output or "").strip() or result.output == "No output returned"
-
-
-def _summarize_qa_command_output(command: str, exit_code: int, output: str) -> Dict[str, Any]:
-    """Build a deterministic, non-secret execution summary for managed QA."""
-    counts: Dict[str, int] = {}
-    for label, pattern in (
-        ("passed", r"(?i)\b(\d+)\s+passed\b"),
-        ("failed", r"(?i)\b(\d+)\s+failed\b"),
-        ("errors", r"(?i)\b(\d+)\s+errors?\b"),
-        ("skipped", r"(?i)\b(\d+)\s+skipped\b"),
-        ("warnings", r"(?i)\b(\d+)\s+warnings?\b"),
-        ("tests", r"(?im)^\s*Tests\s+(\d+)\b"),
-    ):
-        matches = re.findall(pattern, output)
-        if matches:
-            counts[label] = int(matches[-1])
-    parsed_counts = None
-    try:
-        from .required_proof import parse_suite_counts
-        parsed_counts = parse_suite_counts(output)
-    except Exception:
-        parsed_counts = {"collected": None, "executed": None, "compile_failed": False}
-    no_tests = bool(re.search(r"(?i)\b(?:no tests? (?:ran|found)|collected 0 items)\b", output))
-    if parsed_counts.get("collected") == 0 or parsed_counts.get("executed") == 0:
-        no_tests = True
-    parts = [f"exit_code={exit_code}"]
-    parts.extend(f"{name}={value}" for name, value in counts.items())
-    if no_tests:
-        parts.append("no_tests_detected=true")
-    if len(parts) == 1:
-        parts.append(f"output_lines={len(output.splitlines())}")
-    return {
-        "text": "; ".join(parts),
-        "counts": counts,
-        "collected": parsed_counts.get("collected") if parsed_counts else None,
-        "executed": parsed_counts.get("executed") if parsed_counts else None,
-        "compile_failed": bool(parsed_counts.get("compile_failed")) if parsed_counts else False,
-        "no_tests_detected": no_tests,
-        "output_chars": len(output),
-        "command": command,
-    }
-
-
-def _compact_test_diagnostics(
-    diagnostics: Sequence[Mapping[str, Any]],
-    *,
-    max_total_chars: int = 18_000,
-    max_findings_per_command: int = 40,
-) -> List[Dict[str, Any]]:
-    """Reduce repetitive test logs to deterministic, repair-oriented findings."""
-    remaining = max_total_chars
-    compacted: List[Dict[str, Any]] = []
-    finding_pattern = re.compile(
-        r"(?i)(?:^FAILED\s+|^ERROR\s+|UnicodeDecodeError|ModuleNotFoundError|"
-        r"Table\s+['\"].+?doesn't exist|trailing whitespace|space before tab|"
-        r"new blank line at EOF|leftover conflict marker|AssertionError|"
-        r"\b[1-9]\d* failed\b|\b[1-9]\d* errors?\b)"
-    )
-    for diagnostic in diagnostics:
-        command = str(diagnostic.get("command", ""))
-        exit_code = diagnostic.get("exit_code")
-        raw = str(diagnostic.get("output_excerpt", ""))
-        findings: List[str] = []
-        seen: Set[str] = set()
-        for line in raw.splitlines():
-            normalized = line.strip()
-            if not normalized or not finding_pattern.search(normalized):
-                continue
-            if normalized in seen:
-                continue
-            seen.add(normalized)
-            findings.append(normalized[:1000])
-            if len(findings) >= max_findings_per_command:
-                break
-        if not findings and raw:
-            findings.append(raw[-2000:])
-        joined = "\n".join(findings)
-        if len(joined) > remaining:
-            joined = joined[:remaining] + "\n[diagnostics compacted]"
-        remaining = max(0, remaining - len(joined))
-        compacted.append({
-            "command": command,
-            "exit_code": exit_code,
-            "findings": joined,
-            "source_output_truncated": bool(diagnostic.get("output_truncated")) or len(raw) > len(joined),
-        })
-        if remaining == 0:
-            break
-    return compacted
-
-
-def _derive_command_failure_defects(
-    task_id: str,
-    diagnostics: Sequence[Mapping[str, Any]],
-) -> List[Dict[str, Any]]:
-    """Turn Runner-owned command failures into actionable Builder defects."""
-    defects: List[Dict[str, Any]] = []
-    serial = 1
-    for diagnostic in _compact_test_diagnostics(diagnostics):
-        if diagnostic.get("exit_code") == 0:
-            continue
-        command = str(diagnostic.get("command", ""))
-        findings = str(diagnostic.get("findings", "")).strip()
-        if command.startswith("git diff --check "):
-            count_before = len(defects)
-            for line in findings.splitlines():
-                match = re.match(r"^(.+?):(\d+):\s*(.+)$", line)
-                if not match:
-                    continue
-                defects.append({
-                    "defect_id": f"DEF-{task_id}-RUNNER-{serial:02d}",
-                    "severity": "P2",
-                    "file_path": match.group(1),
-                    "line_range": match.group(2),
-                    "description": f"Candidate format gate failed: {match.group(3)}",
-                    "suggested_fix": "Remove the reported whitespace/format defect without changing unrelated behavior.",
-                })
-                serial += 1
-            if len(defects) > count_before:
-                continue
-        defects.append({
-            "defect_id": f"DEF-{task_id}-RUNNER-{serial:02d}",
-            "severity": "P1",
-            "description": (
-                f"Runner-controlled command `{command}` exited {diagnostic.get('exit_code')}. "
-                f"Repair the candidate so the same command passes. Key findings:\n{findings or '[no parseable finding]'}"
-            )[:8000],
-            "suggested_fix": "Fix the underlying application, migration, or test code; do not bypass or weaken the command gate.",
-        })
-        serial += 1
-    return defects
 
 
 def _qa_fail_from_runner_command_evidence(
@@ -798,25 +220,6 @@ def _qa_fail_from_runner_command_evidence(
     )
 
 
-def _build_qa_subprocess_env() -> Dict[str, str]:
-    """Create a deterministic test environment without inherited host credentials."""
-    clean_env = {
-        key: value
-        for key, value in os.environ.items()
-        if not any(part in key.upper() for part in SENSITIVE_QA_ENV_NAME_PARTS)
-    }
-    clean_env.update({
-        "CI": "1",
-        "PYTHONNOUSERSITE": "1",
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "NO_UPDATE_NOTIFIER": "1",
-        "NPM_CONFIG_AUDIT": "false",
-        "NPM_CONFIG_FUND": "false",
-        "NPM_CONFIG_UPDATE_NOTIFIER": "false",
-    })
-    return clean_env
-
-
 def _extract_capabilities_extra(caps: Any) -> Dict[str, Any]:
     if not caps:
         return {}
@@ -849,270 +252,6 @@ def _extract_real_invocation_id(result: AgentResult, handle: AgentHandle, *, dia
                     return str(inv).strip()
 
     return None
-
-
-def _validate_qa_test_command(test_cmd: str, worktree_dir: str) -> Tuple[bool, Optional[str], List[str]]:
-    """严格校验 QA 测试命令族、受控参数与路径边界（P2 门禁）"""
-    if not test_cmd or not test_cmd.strip():
-        return False, "QA test command cannot be empty", []
-
-    for token in FORBIDDEN_SHELL_TOKENS:
-        if token in test_cmd:
-            return False, f"Dangerous shell operator '{token}' forbidden in QA test command", []
-
-    try:
-        args = shlex.split(test_cmd, posix=(sys.platform != "win32"))
-    except Exception as e:
-        return False, f"Failed to parse test command: {e}", []
-
-    # Windows shlex(posix=False) preserves surrounding quotes.  Normalize only
-    # balanced outer quotes; embedded content and shell operators remain subject
-    # to the existing fail-closed checks above.
-    args = [
-        arg[1:-1] if len(arg) >= 2 and arg[0] == arg[-1] and arg[0] in {'"', "'"} else arg
-        for arg in args
-    ]
-
-    if not args:
-        return False, "QA test command parsed to empty argument list", []
-
-    raw_bin = args[0]
-    base_bin = os.path.basename(raw_bin).lower()
-
-    if not os.path.isabs(raw_bin) and os.path.dirname(raw_bin):
-        return False, "QA test executable must be an absolute trusted interpreter or a bare allowlisted command", []
-
-    if os.path.isabs(raw_bin):
-        is_allowed_bin = bool(
-            sys.executable
-            and os.path.normcase(os.path.realpath(raw_bin))
-            == os.path.normcase(os.path.realpath(sys.executable))
-        )
-    else:
-        is_allowed_bin = base_bin in ALLOWED_TEST_BINARIES
-    if not is_allowed_bin:
-        return False, f"Binary '{raw_bin}' is not in allowed test runner whitelist ({sorted(ALLOWED_TEST_BINARIES)})", []
-
-    if base_bin in FORBIDDEN_DANGEROUS_COMMANDS:
-        return False, f"Command '{base_bin}' is strictly forbidden in QA test execution", []
-
-    python_bins = {"python", "python.exe", "python3", "python3.exe", "py", "py.exe"}
-    if sys.executable:
-        python_bins.add(os.path.basename(sys.executable).lower())
-    if base_bin in python_bins:
-        if len(args) < 3 or args[1:3] != ["-m", "pytest"]:
-            return False, "Python QA commands must use the controlled 'python -m pytest' entry point", []
-        runner_args = args[3:]
-    elif base_bin in {"pytest", "pytest.exe"}:
-        runner_args = args[1:]
-    elif base_bin in {"npm", "npm.cmd", "npm.exe"}:
-        if args[1:2] == ["test"]:
-            runner_args = args[2:]
-        elif len(args) >= 3 and args[1] == "run":
-            npm_script = args[2]
-            if npm_script in {"test", "build"} or NPM_TEST_SCRIPT_PATTERN.fullmatch(npm_script):
-                runner_args = args[3:]
-            else:
-                return False, (
-                    "npm QA scripts are limited to 'test', 'test:<safe-namespace>', or 'build'"
-                ), []
-        else:
-            return False, (
-                "npm QA commands are limited to 'npm test', 'npm run test[:<safe-namespace>]', "
-                "or 'npm run build'"
-            ), []
-    elif base_bin in {"npx", "npx.cmd", "npx.exe"}:
-        if len(args) < 3 or args[1].lower() != "--no-install" or args[2].lower() not in {"jest", "vitest", "mocha"}:
-            return False, "npx QA commands require '--no-install' and are limited to jest, vitest, or mocha", []
-        runner_args = args[3:]
-    elif base_bin in {"cargo", "cargo.exe", "go", "go.exe"}:
-        if args[1:2] != ["test"]:
-            return False, f"{base_bin} QA commands must use the 'test' subcommand", []
-        runner_args = args[2:]
-    else:
-        return False, f"Unsupported QA command shape for '{base_bin}'", []
-
-    # Resolve the executable before dispatch. On Windows, CreateProcess does not
-    # reliably expand a bare `npm` to npm.cmd when shell=False. Python/pytest are
-    # pinned to the interpreter that launched the Runner; other allowlisted
-    # tools must resolve outside the candidate workspace to prevent PATH shadowing.
-    if base_bin in python_bins:
-        if not sys.executable:
-            return False, "[INFRA_TOOL_MISSING] Runner Python executable is unavailable", []
-        resolved_args = [os.path.realpath(sys.executable), *args[1:]]
-    elif base_bin in {"pytest", "pytest.exe"}:
-        if not sys.executable:
-            return False, "[INFRA_TOOL_MISSING] Runner Python executable is unavailable", []
-        resolved_args = [os.path.realpath(sys.executable), "-m", "pytest", *args[1:]]
-    else:
-        resolved_bin = shutil.which(raw_bin)
-        if not resolved_bin:
-            return False, f"[INFRA_TOOL_MISSING] QA test executable '{raw_bin}' was not found on PATH", []
-        resolved_bin = os.path.realpath(resolved_bin)
-        norm_worktree = os.path.normcase(os.path.realpath(worktree_dir))
-        norm_resolved_bin = os.path.normcase(resolved_bin)
-        try:
-            resolved_inside_worktree = os.path.commonpath([norm_worktree, norm_resolved_bin]) == norm_worktree
-        except ValueError:
-            resolved_inside_worktree = False
-        if resolved_inside_worktree:
-            return False, f"QA test executable '{resolved_bin}' resolves inside the candidate workspace", []
-        resolved_args = [resolved_bin, *args[1:]]
-
-    forbidden_runner_flags = {
-        "-p", "--pyargs", "-c", "--config-file", "--rootdir", "--confcutdir",
-        "--override-ini", "-o", "--basetemp", "--ignore", "--ignore-glob",
-    }
-    for index, arg in enumerate(runner_args):
-        lowered = arg.lower()
-        flag_name = lowered.split("=", 1)[0]
-        if flag_name in forbidden_runner_flags:
-            return False, f"QA runner option '{arg}' is forbidden by the production allowlist", []
-        if index > 0 and runner_args[index - 1].lower() in forbidden_runner_flags:
-            return False, f"QA runner option value '{arg}' is forbidden by the production allowlist", []
-
-    norm_worktree = os.path.normcase(os.path.realpath(worktree_dir))
-    for arg in runner_args:
-        path_value = arg.split("=", 1)[1] if arg.startswith("-") and "=" in arg else arg
-        if arg.startswith("-") and path_value == arg:
-            continue
-        looks_like_path = (
-            os.path.isabs(path_value)
-            or "/" in path_value
-            or "\\" in path_value
-            or path_value.endswith((".py", ".js", ".ts", ".java", ".go", ".rs"))
-            or os.path.exists(os.path.join(worktree_dir, path_value))
-        )
-        if not looks_like_path:
-            continue
-        full_arg_path = os.path.normcase(os.path.realpath(os.path.join(worktree_dir, path_value)))
-        try:
-            inside = os.path.commonpath([norm_worktree, full_arg_path]) == norm_worktree
-        except ValueError:
-            inside = False
-        if not inside:
-            return False, f"Argument path '{path_value}' escapes worktree boundary '{worktree_dir}'", []
-
-    return True, None, resolved_args
-
-
-def _validate_reviewer_schema_builtin(data: Any) -> Tuple[bool, Optional[str]]:
-    """纯内置严格 JSON Schema 验证器（零外部依赖，DEF-T0061-1）"""
-    if not isinstance(data, dict):
-        return False, "Root must be a JSON object"
-    required_fields = [
-        "task_id",
-        "baseline_commit",
-        "candidate_commit",
-        "session_id",
-        "review_request_id",
-        "decision",
-        "defects",
-        "summary",
-    ]
-    for field in required_fields:
-        if field not in data:
-            return False, f"Missing required field '{field}'"
-
-    if not isinstance(data["task_id"], str) or not data["task_id"].strip():
-        return False, "task_id must be a non-empty string"
-    if not isinstance(data["baseline_commit"], str) or not re.match(r"^[0-9a-f]{40}$", data["baseline_commit"]):
-        return False, "baseline_commit must be a 40-hex character SHA"
-    if not isinstance(data["candidate_commit"], str) or not re.match(r"^[0-9a-f]{40}$", data["candidate_commit"]):
-        return False, "candidate_commit must be a 40-hex character SHA"
-    if not isinstance(data["session_id"], str) or not data["session_id"].strip():
-        return False, "session_id must be a non-empty string"
-    if not isinstance(data["review_request_id"], str) or not data["review_request_id"].strip():
-        return False, "review_request_id must be a non-empty string"
-    if data["decision"] not in ("PASS", "REJECT"):
-        return False, f"decision must be 'PASS' or 'REJECT', got '{data['decision']}'"
-    if not isinstance(data["defects"], (list, tuple)):
-        return False, "defects must be an array"
-    for d in data["defects"]:
-        if not isinstance(d, dict):
-            return False, "defects items must be objects"
-        if not d.get("defect_id") or not d.get("severity") or not d.get("description"):
-            return False, "defect item missing defect_id, severity, or description"
-        if d.get("severity") not in ("P0", "P1", "P2", "P3"):
-            return False, f"defect severity must be P0, P1, P2, or P3, got '{d.get('severity')}'"
-    if not isinstance(data["summary"], str):
-        return False, "summary must be a string"
-    if set(data) != set(required_fields):
-        return False, "Reviewer output contains unknown additional properties"
-    return True, None
-
-
-def _validate_qa_schema_builtin(data: Any) -> Tuple[bool, Optional[str]]:
-    """Strictly validate QA identity, coverage, negative cases, and command evidence."""
-    if not isinstance(data, dict):
-        return False, "Root must be a JSON object"
-    required_fields = list(QA_JSON_SCHEMA["required"])
-    actual_fields = set(data)
-    if actual_fields != set(required_fields):
-        missing = sorted(set(required_fields) - actual_fields)
-        unknown = sorted(actual_fields - set(required_fields))
-        return False, f"QA output fields mismatch; missing={missing}, unknown={unknown}"
-
-    non_empty_strings = (
-        "task_id",
-        "baseline_commit",
-        "candidate_commit",
-        "session_id",
-        "qa_request_id",
-        "acceptance_criteria_hash",
-        "summary",
-    )
-    for field_name in non_empty_strings:
-        if not isinstance(data[field_name], str) or not data[field_name].strip():
-            return False, f"{field_name} must be a non-empty string"
-    if not re.fullmatch(r"[0-9a-f]{40}", data["baseline_commit"]):
-        return False, "baseline_commit must be a 40-hex character SHA"
-    if not re.fullmatch(r"[0-9a-f]{40}", data["candidate_commit"]):
-        return False, "candidate_commit must be a 40-hex character SHA"
-    if not re.fullmatch(r"[0-9a-f]{64}", data["acceptance_criteria_hash"]):
-        return False, "acceptance_criteria_hash must be a 64-hex character SHA"
-    if data["decision"] not in ("PASS", "FAIL"):
-        return False, "decision must be 'PASS' or 'FAIL'"
-
-    item_contracts = {
-        "acceptance_coverage": ({"criterion_id", "status", "evidence"}, "criterion_id"),
-        "test_commands": ({"command", "exit_code", "summary"}, "command"),
-        "negative_scenarios": ({"name", "status", "evidence"}, "name"),
-    }
-    for collection_name, (allowed_fields, identity_field) in item_contracts.items():
-        value = data[collection_name]
-        if not isinstance(value, list):
-            return False, f"{collection_name} must be an array"
-        for item in value:
-            if not isinstance(item, dict) or set(item) != allowed_fields:
-                return False, f"{collection_name} items must contain only {sorted(allowed_fields)}"
-            if not isinstance(item[identity_field], str) or not item[identity_field].strip():
-                return False, f"{collection_name}.{identity_field} must be a non-empty string"
-            if collection_name == "test_commands":
-                if not isinstance(item["exit_code"], int) or isinstance(item["exit_code"], bool):
-                    return False, "test_commands.exit_code must be an integer"
-                if not isinstance(item["summary"], str) or not item["summary"].strip():
-                    return False, "test_commands.summary must be a non-empty string"
-            else:
-                if item["status"] not in ("PASS", "FAIL"):
-                    return False, f"{collection_name}.status must be PASS or FAIL"
-                if not isinstance(item["evidence"], str) or not item["evidence"].strip():
-                    return False, f"{collection_name}.evidence must be a non-empty string"
-
-    if not isinstance(data["uncovered_risks"], list) or any(
-        not isinstance(item, str) or not item.strip() for item in data["uncovered_risks"]
-    ):
-        return False, "uncovered_risks must be an array of non-empty strings"
-    if not isinstance(data["defects"], list):
-        return False, "defects must be an array"
-    for defect in data["defects"]:
-        if not isinstance(defect, dict):
-            return False, "defects items must be objects"
-        if not defect.get("defect_id") or not defect.get("severity") or not defect.get("description"):
-            return False, "defect item missing defect_id, severity, or description"
-        if defect["severity"] not in ("P0", "P1", "P2", "P3"):
-            return False, "defect severity must be P0, P1, P2, or P3"
-    return True, None
 
 
 def create_default_registry(context_id: str = "prod_runner") -> AdapterRegistry:
@@ -2431,113 +1570,14 @@ class ProductionRunner:
         invocation_id: str,
         review_request_id: str,
     ) -> ReviewerStructuredOutput:
-        """严格解析 Reviewer 结构化 JSON 返回值并强制核验 Schema 与身份绑定（DEF-T0061-1）"""
-        json_obj = _extract_embedded_json_object(raw_output, REVIEWER_JSON_SCHEMA["required"])
-
-        if json_obj is None:
-            return ReviewerStructuredOutput(
-                task_id=task_id,
-                baseline_commit=baseline_commit,
-                candidate_commit=candidate_commit,
-                session_id=session_id,
-                host_invocation_id=invocation_id,
-                review_request_id=review_request_id,
-                decision="REJECT",
-                defects=(
-                    {
-                        "defect_id": f"DEF-{task_id}-SCHEMA-VIOLATION",
-                        "severity": "P1",
-                        "description": f"Reviewer did not return valid JSON according to schema: {raw_output[:200]}",
-                    },
-                ),
-                summary="Reviewer response violated structured JSON schema.",
-            )
-
-        valid, err_msg = _validate_reviewer_schema_builtin(json_obj)
-        if not valid:
-            return ReviewerStructuredOutput(
-                task_id=task_id,
-                baseline_commit=baseline_commit,
-                candidate_commit=candidate_commit,
-                session_id=session_id,
-                host_invocation_id=invocation_id,
-                review_request_id=review_request_id,
-                decision="REJECT",
-                defects=(
-                    {
-                        "defect_id": f"DEF-{task_id}-SCHEMA-VIOLATION",
-                        "severity": "P1",
-                        "description": f"Reviewer JSON failed schema validation: {err_msg}",
-                    },
-                ),
-                summary="Reviewer response violated structured JSON schema.",
-            )
-
-        mismatches = []
-        if json_obj.get("task_id") != task_id:
-            mismatches.append(f"task_id mismatch: expected '{task_id}', got '{json_obj.get('task_id')}'")
-        if json_obj.get("baseline_commit") != baseline_commit:
-            mismatches.append(f"baseline_commit mismatch: expected '{baseline_commit}', got '{json_obj.get('baseline_commit')}'")
-        if json_obj.get("candidate_commit") != candidate_commit:
-            mismatches.append(f"candidate_commit mismatch: expected '{candidate_commit}', got '{json_obj.get('candidate_commit')}'")
-        if json_obj.get("session_id") != session_id:
-            mismatches.append(f"session_id mismatch: expected '{session_id}', got '{json_obj.get('session_id')}'")
-        if json_obj.get("review_request_id") != review_request_id:
-            mismatches.append(
-                "review_request_id mismatch: "
-                f"expected '{review_request_id}', got '{json_obj.get('review_request_id')}'"
-            )
-
-        if mismatches:
-            return ReviewerStructuredOutput(
-                task_id=task_id,
-                baseline_commit=baseline_commit,
-                candidate_commit=candidate_commit,
-                session_id=session_id,
-                host_invocation_id=invocation_id,
-                review_request_id=review_request_id,
-                decision="REJECT",
-                defects=(
-                    {
-                        "defect_id": f"DEF-{task_id}-IDENTITY-MISMATCH",
-                        "severity": "P1",
-                        "description": "; ".join(mismatches),
-                    },
-                ),
-                summary="Identity binding mismatch in reviewer structured output",
-            )
-
-        decision = json_obj["decision"]
-        raw_defects = json_obj.get("defects", [])
-        if decision == "PASS" and raw_defects:
-            return ReviewerStructuredOutput(
-                task_id=task_id,
-                baseline_commit=baseline_commit,
-                candidate_commit=candidate_commit,
-                session_id=session_id,
-                host_invocation_id=invocation_id,
-                review_request_id=review_request_id,
-                decision="REJECT",
-                defects=(
-                    {
-                        "defect_id": f"DEF-{task_id}-INVALID-PASS",
-                        "severity": "P1",
-                        "description": "Reviewer returned decision 'PASS' but provided non-empty defects list.",
-                    },
-                ),
-                summary="Reviewer returned contradictory PASS decision with non-empty defects list.",
-            )
-
-        return ReviewerStructuredOutput(
-            task_id=task_id,
-            baseline_commit=baseline_commit,
-            candidate_commit=candidate_commit,
-            session_id=session_id,
-            host_invocation_id=invocation_id,
-            review_request_id=review_request_id,
-            decision=decision,
-            defects=tuple(raw_defects),
-            summary=json_obj.get("summary", ""),
+        return _runner_parsers._parse_reviewer_structured_json(
+            raw_output,
+            task_id,
+            baseline_commit,
+            candidate_commit,
+            session_id,
+            invocation_id,
+            review_request_id,
         )
 
     def _parse_qa_structured_json(
@@ -2554,137 +1594,20 @@ class ProductionRunner:
         expected_test_commands: Sequence[str],
         expected_command_results: Sequence[Mapping[str, Any]] = (),
     ) -> QAStructuredOutput:
-        """Parse QA output and fail closed on identity, coverage, or adversarial-test gaps."""
-
-        def failed(defect_suffix: str, description: str) -> QAStructuredOutput:
-            return QAStructuredOutput(
-                task_id=task_id,
-                baseline_commit=baseline_commit,
-                candidate_commit=candidate_commit,
-                session_id=session_id,
-                host_invocation_id=invocation_id,
-                qa_request_id=qa_request_id,
-                acceptance_criteria_hash=acceptance_criteria_hash,
-                decision="FAIL",
-                uncovered_risks=(description,),
-                defects=({
-                    "defect_id": f"DEF-{task_id}-{defect_suffix}",
-                    "severity": "P1",
-                    "description": description,
-                },),
-                summary=description,
-            )
-
-        if len(raw_output) > MAX_QA_OUTPUT_CHARS:
-            return failed("QA-SCHEMA-VIOLATION", report_diagnostic(raw_output)["detail"])
-        json_obj = _extract_embedded_json_object(raw_output, QA_JSON_SCHEMA["required"])
-        diagnostic = report_diagnostic(raw_output, json_obj)
-        if isinstance(json_obj, Mapping):
-            normalized_legacy = _normalize_known_qa_legacy_shape(
-                json_obj,
-                task_id=task_id,
-                baseline_commit=baseline_commit,
-                candidate_commit=candidate_commit,
-                session_id=session_id,
-                qa_request_id=qa_request_id,
-                acceptance_criteria_hash=acceptance_criteria_hash,
-                runner_command_results=expected_command_results,
-            )
-            json_obj = normalized_legacy
-        if json_obj is None:
-            return failed("QA-SCHEMA-VIOLATION", f"{diagnostic['kind']}: {diagnostic['detail']}")
-
-        valid, error = _validate_qa_schema_builtin(json_obj)
-        if not valid:
-            return failed("QA-SCHEMA-VIOLATION", f"QA JSON failed schema validation: {error}; {diagnostic['detail']}")
-
-        expected_identity = {
-            "task_id": task_id,
-            "baseline_commit": baseline_commit,
-            "candidate_commit": candidate_commit,
-            "session_id": session_id,
-            "qa_request_id": qa_request_id,
-            "acceptance_criteria_hash": acceptance_criteria_hash,
-        }
-        mismatches = [
-            f"{name} mismatch: expected '{expected}', got '{json_obj.get(name)}'"
-            for name, expected in expected_identity.items()
-            if json_obj.get(name) != expected
-        ]
-        if mismatches:
-            return failed("QA-IDENTITY-MISMATCH", "; ".join(mismatches))
-
-        decision = json_obj["decision"]
-        defects = tuple(json_obj["defects"])
-        uncovered_risks = tuple(json_obj["uncovered_risks"])
-        coverage = tuple(json_obj["acceptance_coverage"])
-        command_reports = tuple(json_obj["test_commands"])
-        negative_scenarios = tuple(json_obj["negative_scenarios"])
-
-        if decision == "PASS":
-            expected_ids = tuple(expected_criterion_ids)
-            actual_ids = tuple(item["criterion_id"] for item in coverage)
-            if len(actual_ids) != len(set(actual_ids)) or set(actual_ids) != set(expected_ids):
-                return failed(
-                    "QA-COVERAGE-GAP",
-                    f"QA acceptance coverage must match every criterion exactly once; expected={list(expected_ids)}, actual={list(actual_ids)}",
-                )
-            if any(item["status"] != "PASS" for item in coverage):
-                return failed("QA-COVERAGE-FAIL", "QA cannot PASS while an acceptance criterion is not PASS.")
-
-            reported_commands = tuple(item["command"] for item in command_reports)
-            reports_by_command = {item["command"]: item for item in command_reports}
-            missing_commands = [command for command in expected_test_commands if command not in reports_by_command]
-            unexpected_commands = [command for command in reported_commands if command not in expected_test_commands]
-            duplicate_commands = len(reported_commands) != len(set(reported_commands))
-            failed_commands = [
-                command for command in expected_test_commands
-                if command in reports_by_command and reports_by_command[command]["exit_code"] != 0
-            ]
-            no_test_commands = [
-                str(item.get("command")) for item in expected_command_results
-                if item.get("no_tests_detected")
-            ]
-            if no_test_commands:
-                return failed(
-                    "QA-NO-TESTS",
-                    "Required test commands executed zero tests and must be repaired: "
-                    + ", ".join(no_test_commands),
-                )
-            if missing_commands or unexpected_commands or duplicate_commands or failed_commands:
-                return failed(
-                    "QA-COMMAND-GAP",
-                    "QA command evidence must match every required command exactly once; "
-                    f"missing={missing_commands}, unexpected={unexpected_commands}, "
-                    f"duplicates={duplicate_commands}, failed={failed_commands}",
-                )
-            if not negative_scenarios:
-                return failed("QA-NEGATIVE-GAP", "QA PASS requires at least one independently verified negative scenario.")
-            if any(item["status"] != "PASS" for item in negative_scenarios):
-                return failed("QA-NEGATIVE-FAIL", "QA cannot PASS while a negative scenario is not PASS.")
-            if uncovered_risks:
-                return failed("QA-UNCOVERED-RISK", "QA cannot PASS with uncovered risks: " + "; ".join(uncovered_risks))
-            if defects:
-                return failed("QA-INVALID-PASS", "QA returned PASS with non-empty defects.")
-        elif not defects:
-            return failed("QA-INVALID-FAIL", "QA returned FAIL without structured defects.")
-
-        return QAStructuredOutput(
-            task_id=task_id,
-            baseline_commit=baseline_commit,
-            candidate_commit=candidate_commit,
-            session_id=session_id,
-            host_invocation_id=invocation_id,
-            qa_request_id=qa_request_id,
-            acceptance_criteria_hash=acceptance_criteria_hash,
-            decision=decision,
-            acceptance_coverage=coverage,
-            test_commands=command_reports,
-            negative_scenarios=negative_scenarios,
-            uncovered_risks=uncovered_risks,
-            defects=defects,
-            summary=json_obj["summary"],
+        return _runner_parsers._parse_qa_structured_json(
+            raw_output,
+            task_id,
+            baseline_commit,
+            candidate_commit,
+            session_id,
+            invocation_id,
+            qa_request_id,
+            acceptance_criteria_hash,
+            expected_criterion_ids,
+            expected_test_commands,
+            expected_command_results,
         )
+
 
     def _note_subprocess_time(self, kind: str, seconds: float) -> None:
         """累计子进程耗时。未走 __init__ 的探测实例也不因缺字段中断扫描。"""
@@ -2751,6 +1674,7 @@ class ProductionRunner:
             baseline_commit=spec.baseline_commit,
             ledger_root=self._prerun_ledger_root(),
             cancel_check=lambda: self._is_cancellation_requested(task_id),
+            timeout_seconds=float(spec.qa_timeout_seconds),
         )
 
     def start(

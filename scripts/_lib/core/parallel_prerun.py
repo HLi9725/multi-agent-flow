@@ -21,6 +21,13 @@ import time
 import uuid
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
+from .required_proof import is_build_command
+from .runner_commands import (
+    _build_qa_subprocess_env,
+    _summarize_qa_command_output,
+    _validate_qa_test_command,
+)
+
 
 _PRESERVE = {"INVALIDATED", "BLOCKED"}
 _NETWORK_MARKERS = ("http://", "https://", "curl", "wget", "pip", "ssh")
@@ -103,6 +110,7 @@ class ParallelPrerunCoordinator:
         baseline_commit: str,
         ledger_root: str,
         cancel_check: Callable[[], bool],
+        timeout_seconds: float,
     ) -> None:
         self.configure(ledger_root)
         command_list = tuple(str(item) for item in commands)
@@ -150,7 +158,17 @@ class ParallelPrerunCoordinator:
         thread = threading.Thread(
             target=self._run,
             name=f"yy-prerun-{task_id}",
-            args=(task_id, candidate_commit, generation, command_list, source_worktree, baseline_commit, cancel_check, event),
+            args=(
+                task_id,
+                candidate_commit,
+                generation,
+                command_list,
+                source_worktree,
+                baseline_commit,
+                cancel_check,
+                event,
+                float(timeout_seconds),
+            ),
             daemon=False,
         )
         with self._lock:
@@ -304,6 +322,7 @@ class ParallelPrerunCoordinator:
         baseline_commit: str,
         cancel_check: Callable[[], bool],
         event: threading.Event,
+        timeout_seconds: float,
     ) -> None:
         started = time.monotonic()
         checkout = ""
@@ -349,6 +368,7 @@ class ParallelPrerunCoordinator:
                     source_worktree=source_worktree,
                     event=event,
                     cancel_check=cancel_check,
+                    timeout_seconds=timeout_seconds,
                 )
         except Exception as exc:
             payload = _terminal_payload(commands, "BLOCKED", f"prerun_exception:{type(exc).__name__}", max(0.0, time.monotonic() - started))
@@ -650,13 +670,8 @@ def _execute_isolated(
     source_worktree: str,
     event: threading.Event,
     cancel_check: Callable[[], bool],
+    timeout_seconds: float,
 ) -> Dict[str, Any]:
-    from .production_runner import (
-        _build_qa_subprocess_env,
-        _summarize_qa_command_output,
-        _validate_qa_test_command,
-    )
-
     with open(database_path, "ab"):
         pass
     env = _build_qa_subprocess_env()
@@ -702,7 +717,9 @@ def _execute_isolated(
                 reason = error or "command_rejected"
                 continue
         started = time.monotonic()
-        exit_code, output, blocked = _run_cancellable(args, checkout, env, event, cancel_check)
+        exit_code, output, blocked = _run_cancellable(
+            args, checkout, env, event, cancel_check, timeout_seconds,
+        )
         duration = round(max(0.0, time.monotonic() - started), 6)
         machine_seconds += duration
         if command.startswith("git diff --check"):
@@ -726,8 +743,14 @@ def _execute_isolated(
             status = "FAILED"
             overall = "FAILED"
             reason = "compile_failed"
-        elif not command.startswith("git diff --check") and (
-            summary.get("no_tests_detected") or summary.get("executed") in (0, None) or summary.get("collected") in (0, None)
+        elif (
+            not command.startswith("git diff --check")
+            and not is_build_command(command)
+            and (
+                summary.get("no_tests_detected")
+                or summary.get("executed") in (0, None)
+                or summary.get("collected") in (0, None)
+            )
         ):
             status = "NOT_EXECUTED"
             if overall == "READY":
@@ -769,6 +792,7 @@ def _run_cancellable(
     env: Mapping[str, str],
     event: threading.Event,
     cancel_check: Callable[[], bool],
+    timeout_seconds: float,
 ) -> tuple:
     proc = subprocess.Popen(
         list(args),
@@ -780,7 +804,7 @@ def _run_cancellable(
         encoding="utf-8",
         errors="replace",
     )
-    deadline = time.monotonic() + 120.0
+    deadline = time.monotonic() + float(timeout_seconds)
     while True:
         if _cancelled(event, cancel_check):
             proc.kill()

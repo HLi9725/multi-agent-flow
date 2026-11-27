@@ -10,6 +10,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
+from .runner_commands import _TRANSIENT_HOST_FAILURE_PATTERNS as _TRANSIENT
+
 try:
     from .rule_source import PROFILE_VERSION, gates_text, source_version
 except ImportError:  # python path/to/validate_transition.py
@@ -43,13 +45,6 @@ RISK_PATTERNS = (
     )),
 )
 
-_TRANSIENT = (
-    ("CAPACITY", re.compile(r"\b503\b|service unavailable|(?:\bunavailable\b).*(?:capacity|temporar|server)|no capacity available", re.I)),
-    ("RATE_LIMIT", re.compile(r"(?:\b429\b|rate[ -]?limit|too many requests|resource_exhausted)", re.I)),
-    ("BAD_GATEWAY", re.compile(r"\b502\b|bad gateway", re.I)),
-    ("GATEWAY_TIMEOUT", re.compile(r"\b504\b|gateway timeout", re.I)),
-    ("TRANSIENT_NETWORK", re.compile(r"connection (?:reset|aborted)|temporar(?:y|ily) unavailable|i/o timeout", re.I)),
-)
 _AUTH = re.compile(
     r"permission|denied_actions|access denied|unauthori[sz]ed|forbidden|authentication",
     re.I,
