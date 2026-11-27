@@ -5,7 +5,6 @@ import os
 import re
 import secrets
 import shutil
-import signal
 import subprocess
 import sys
 import threading
@@ -29,6 +28,7 @@ from ..core.agent_schema import (
     HostCapabilities,
 )
 from ..core.host_adapter import BaseHostAdapter
+from .base_subprocess import BaseSubprocessAdapter
 from ..core.adapter_manifest import (
     AdapterManifest,
     AuthBoundaryType,
@@ -62,17 +62,6 @@ def _authoritative_permission_denial(events, error_msg, stderr_text) -> bool:
         if _is_host_permission_denial(message, None if payload is None else str(payload)):
             return True
     return False
-
-
-def _close_process_pipes(process: subprocess.Popen) -> None:
-    for name in ("stdin", "stdout", "stderr"):
-        stream = getattr(process, name, None)
-        if stream is None:
-            continue
-        try:
-            stream.close()
-        except Exception:
-            pass
 
 
 def _is_host_permission_denial(*parts: Optional[str]) -> bool:
@@ -143,7 +132,7 @@ def _resolve_git_common_dir(workspace_dir: str) -> Optional[str]:
     return resolved if os.path.isdir(resolved) else None
 
 
-class CodexCliAdapter(BaseHostAdapter):
+class CodexCliAdapter(BaseSubprocessAdapter, BaseHostAdapter):
     """
     Reference Host Adapter for OpenAI Codex CLI.
     Enforces role-based sandboxing, permission approval contracts (§7.1),
@@ -345,13 +334,7 @@ class CodexCliAdapter(BaseHostAdapter):
         if self._is_real_host and (not self._executable_path or not os.path.exists(self._executable_path)):
             raise AgentNotSupportedError(f"Codex CLI executable not found at '{self._executable_path}'.")
 
-        creationflags = 0
-        popen_kwargs: Dict[str, Any] = {}
-        if sys.platform.startswith("win"):
-            # CREATE_NEW_PROCESS_GROUP for clean process tree termination
-            creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
-        else:
-            popen_kwargs["start_new_session"] = True
+        creationflags, popen_kwargs = self.subprocess_group_options()
 
         handle = AgentHandle(
             session_id=session_id,
@@ -482,16 +465,11 @@ class CodexCliAdapter(BaseHostAdapter):
                     pass
             stdout_data, stderr_data = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            self._terminate_process_tree(process)
-            try:
-                process.wait(timeout=5)
-            except Exception:
-                pass
-            _close_process_pipes(process)
+            self._reap_timed_out_process(process)
             with self._lock:
-                current = session_data.get("result")
-                if isinstance(current, AgentResult) and current.status == AgentStatus.CANCELLED:
-                    return current
+                cancelled = self.preserved_cancelled_result(session_data)
+                if cancelled is not None:
+                    return cancelled
                 self._running_sessions.pop(handle.session_id, None)
             raise AgentTimeoutError(f"Codex CLI session '{handle.session_id}' timed out after {timeout}s")
 
@@ -534,9 +512,9 @@ class CodexCliAdapter(BaseHostAdapter):
         )
 
         with self._lock:
-            current = session_data.get("result")
-            if isinstance(current, AgentResult) and current.status == AgentStatus.CANCELLED:
-                return current
+            cancelled = self.preserved_cancelled_result(session_data)
+            if cancelled is not None:
+                return cancelled
             session_data["completed"] = True
             session_data["thread_id"] = detected_thread_id
             session_data["invocation_id"] = final_invocation_id
@@ -621,44 +599,6 @@ class CodexCliAdapter(BaseHostAdapter):
             if data:
                 return dict(data.get("usage", {}))
         return {}
-
-    def _terminate_process_tree(self, process: subprocess.Popen) -> None:
-        """Safely terminate child process and its process tree on Windows/POSIX."""
-        if process is None or process.poll() is not None:
-            return
-
-        try:
-            if sys.platform.startswith("win"):
-                # Windows taskkill /F /T kills child process tree
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(process.pid)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=False
-                )
-            else:
-                try:
-                    os.killpg(os.getpgid(process.pid), signal.SIGTERM)
-                except Exception:
-                    process.terminate()
-                try:
-                    process.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-                    except Exception:
-                        process.kill()
-                    process.wait(timeout=2.0)
-        except Exception:
-            try:
-                process.kill()
-            except Exception:
-                pass
-        try:
-            process.wait(timeout=2.0)
-        except Exception:
-            pass
-        _close_process_pipes(process)
 
     def _parse_jsonl_output(
         self,
