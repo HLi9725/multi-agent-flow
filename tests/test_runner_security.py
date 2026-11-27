@@ -11,6 +11,8 @@ import subprocess
 import sys
 import time
 import pytest
+
+from yy_git_seed import materialize_git_seed
 import yaml
 
 from scripts._lib.core.adapter_registry import AdapterRegistry
@@ -102,7 +104,7 @@ def test_installed_npm_resolves_to_an_absolute_executable(tmp_path):
 def mock_git_repo(tmp_path):
     repo_dir = tmp_path / "repo"
     repo_dir.mkdir()
-    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+    materialize_git_seed(repo_dir)
     subprocess.run(["git", "config", "user.name", "TestDev"], cwd=repo_dir, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.email", "test@test.com"], cwd=repo_dir, check=True, capture_output=True)
 

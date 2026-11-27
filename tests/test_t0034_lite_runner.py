@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
 """DEF-T0034-5..9：真实 ProductionRunner 方法与检查点，宿主为测试双重。"""
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 import yaml
+
+pytestmark = pytest.mark.slow
 
 from scripts._lib.core.adapter_registry import AdapterRegistry
 from scripts._lib.core.agent_schema import (
@@ -39,6 +40,17 @@ type: guide
 """
 
 
+def _materialize_git_seed(dest):
+    import importlib.util
+    if "yy_git_seed" not in sys.modules:
+        path = Path(__file__).with_name("git_seed.py")
+        spec = importlib.util.spec_from_file_location("yy_git_seed", path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["yy_git_seed"] = module
+        spec.loader.exec_module(module)
+    return sys.modules["yy_git_seed"].materialize_git_seed(dest)
+
+
 def _git(repo, *args):
     subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
 
@@ -46,7 +58,7 @@ def _git(repo, *args):
 def _prepare_repo(tmp_path, task_id):
     repo = tmp_path / "repo"
     repo.mkdir()
-    _git(repo, "init")
+    _materialize_git_seed(repo)
     _git(repo, "config", "user.name", "Dev")
     _git(repo, "config", "user.email", "dev@example.com")
     (repo / ".gitignore").write_text(

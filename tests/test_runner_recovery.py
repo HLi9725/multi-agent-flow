@@ -13,6 +13,10 @@ from dataclasses import replace
 import pytest
 import yaml
 
+from yy_git_seed import materialize_git_seed
+
+pytestmark = pytest.mark.slow
+
 from scripts._lib.core.adapter_registry import AdapterRegistry
 from scripts._lib.core.agent_schema import (
     AgentHandle,
@@ -38,7 +42,7 @@ from scripts._lib.hosts.codex_cli_adapter import CodexCliAdapter, create_codex_c
 def test_acceptance_commands_bind_confirmation_and_return_original_task(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
-    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    materialize_git_seed(repo)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
     (repo / "app.txt").write_text("candidate\n", encoding="utf-8")
@@ -313,7 +317,7 @@ def test_runner_resume_breakpoint_and_integrity_verification(tmp_path, monkeypat
     """
     repo_dir = tmp_path / "repo"
     repo_dir.mkdir()
-    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+    materialize_git_seed(repo_dir)
     subprocess.run(["git", "config", "user.name", "TestDev"], cwd=repo_dir, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.email", "test@test.com"], cwd=repo_dir, check=True, capture_output=True)
 
@@ -625,7 +629,7 @@ def test_legacy_contract_snapshot_migrates_once_without_weakening_v2_guard(tmp_p
 def test_accept_replays_same_sha_evidence_and_records_user_confirmation(tmp_path, monkeypatch, corruption):
     repo = tmp_path / "accept-repo"
     repo.mkdir()
-    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    materialize_git_seed(repo)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
     (repo / "app.txt").write_text("base\n", encoding="utf-8")

@@ -2,6 +2,7 @@
 """Standard 候选冻结后的并行预跑：五态都走假宿主和本地命令。"""
 import json
 import os
+import pytest
 import subprocess
 import threading
 import time
@@ -28,6 +29,8 @@ from scripts._lib.hosts.codex_cli_adapter import CodexCliAdapter, create_codex_c
 
 import scripts._lib.core.parallel_prerun as prerun_mod
 import scripts._lib.core.production_runner as runner_mod
+
+pytestmark = [pytest.mark.integration, pytest.mark.slow]
 
 
 FAST_TEST = """

@@ -14,6 +14,10 @@ from pathlib import Path
 import pytest
 import yaml
 
+from yy_git_seed import materialize_git_seed
+
+pytestmark = pytest.mark.slow
+
 from scripts._lib.core.adapter_registry import AdapterRegistry
 from scripts._lib.core.agent_schema import (
     AgentHandle,
@@ -44,7 +48,7 @@ from scripts._lib.hosts.codex_cli_adapter import CodexCliAdapter, create_codex_c
 def mock_git_repo(tmp_path):
     repo_dir = tmp_path / "repo"
     repo_dir.mkdir()
-    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+    materialize_git_seed(repo_dir)
     subprocess.run(["git", "config", "user.name", "TestDev"], cwd=repo_dir, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.email", "test@test.com"], cwd=repo_dir, check=True, capture_output=True)
 
@@ -74,7 +78,7 @@ def mock_git_repo(tmp_path):
 def test_finalize_builder_candidate_creates_controlled_commit(tmp_path):
     repo_dir = tmp_path / "builder-repo"
     repo_dir.mkdir()
-    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+    materialize_git_seed(repo_dir)
     subprocess.run(["git", "config", "user.name", "TestDev"], cwd=repo_dir, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.email", "test@test.com"], cwd=repo_dir, check=True, capture_output=True)
     (repo_dir / "README.md").write_text("# Test\n", encoding="utf-8")
@@ -101,7 +105,7 @@ def test_finalize_builder_candidate_creates_controlled_commit(tmp_path):
 def test_finalize_builder_candidate_rejects_empty_output(tmp_path):
     repo_dir = tmp_path / "empty-builder-repo"
     repo_dir.mkdir()
-    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+    materialize_git_seed(repo_dir)
     subprocess.run(["git", "config", "user.name", "TestDev"], cwd=repo_dir, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.email", "test@test.com"], cwd=repo_dir, check=True, capture_output=True)
     (repo_dir / "README.md").write_text("# Test\n", encoding="utf-8")
@@ -117,7 +121,7 @@ def test_finalize_builder_candidate_rejects_empty_output(tmp_path):
 def test_finalize_builder_repair_requires_a_new_candidate(tmp_path):
     repo_dir = tmp_path / "repair-builder-repo"
     repo_dir.mkdir()
-    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+    materialize_git_seed(repo_dir)
     subprocess.run(["git", "config", "user.name", "TestDev"], cwd=repo_dir, check=True)
     subprocess.run(["git", "config", "user.email", "test@test.com"], cwd=repo_dir, check=True)
     (repo_dir / "value.py").write_text("VALUE = 1\n", encoding="utf-8")
@@ -177,7 +181,7 @@ def test_empty_host_completion_and_repair_diagnostics_are_deterministic():
 def test_reviewer_diff_bundle_is_inline_bounded_and_nonempty(tmp_path):
     repo_dir = tmp_path / "review-repo"
     repo_dir.mkdir()
-    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+    materialize_git_seed(repo_dir)
     subprocess.run(["git", "config", "user.name", "TestDev"], cwd=repo_dir, check=True)
     subprocess.run(["git", "config", "user.email", "test@test.com"], cwd=repo_dir, check=True)
     (repo_dir / "value.py").write_text("VALUE = 1\n", encoding="utf-8")
@@ -204,7 +208,7 @@ def test_reviewer_diff_bundle_is_inline_bounded_and_nonempty(tmp_path):
 def test_runner_security_scan_is_candidate_bound_and_fail_closed(tmp_path):
     repo_dir = tmp_path / "security-repo"
     repo_dir.mkdir()
-    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+    materialize_git_seed(repo_dir)
     subprocess.run(["git", "config", "user.name", "TestDev"], cwd=repo_dir, check=True)
     subprocess.run(["git", "config", "user.email", "test@test.com"], cwd=repo_dir, check=True)
     (repo_dir / "app.py").write_text("TOKEN = None\n", encoding="utf-8")

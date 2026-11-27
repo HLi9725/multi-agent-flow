@@ -444,6 +444,7 @@ def test_runner_checkpoint_preserves_cursor_configuration():
     assert ckpt.execution_options["cursor_runtime"] == "local"
 
 
+@pytest.mark.slow
 def test_runner_full_e2e_with_cursor_sdk(mock_repo, tmp_path, monkeypatch):
     monkeypatch.setenv("CURSOR_API_KEY", "mock_key_test_123")
     repo_dir, head_sha = mock_repo
@@ -1512,6 +1513,7 @@ def test_cursor_sdk_subagent_tool_rejection_and_inline_override(tmp_path, monkey
     assert not created_agent.local.dirs
 
 
+@pytest.mark.slow
 def test_live_e2e_cli_validations(monkeypatch, capsys):
     from scripts.run_cursor_sdk_live_e2e import main as live_e2e_main
 
@@ -1539,6 +1541,7 @@ def test_live_e2e_cli_validations(monkeypatch, capsys):
     assert "Invalid --task-id" in err
 
 
+@pytest.mark.slow
 def test_live_e2e_setup_fixture_and_spec_loading():
     from scripts.run_cursor_sdk_live_e2e import _setup_isolated_fixture, _safe_rmtree
     from scripts._lib.core.task_spec_loader import load_task_execution_spec
@@ -1565,6 +1568,7 @@ def test_live_e2e_setup_fixture_and_spec_loading():
         assert not os.path.exists(temp_repo)
 
 
+@pytest.mark.slow
 def test_live_e2e_execution_terminal_state_and_cleanup(monkeypatch):
     from scripts.run_cursor_sdk_live_e2e import main as live_e2e_main
 

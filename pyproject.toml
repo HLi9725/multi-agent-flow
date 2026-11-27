@@ -9,6 +9,17 @@ line-length = 120
 target-version = "py39"
 extend-exclude = ["user_data", "workflow_policies"]
 
+[project.optional-dependencies]
+test = ["pytest-xdist"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "unit: 不依赖外部服务的逻辑用例",
+    "integration: 本地 Runner、Git 或看板协作用例",
+    "slow: 重 IO 或端到端用例，开发期可用 pytest -m \"not slow\" 跳过；完整准出仍全部执行",
+]
+
 [tool.ruff.lint]
 # 基础正确性规则。不在此仓库做全量格式化。
 select = ["E4", "E7", "E9", "F"]

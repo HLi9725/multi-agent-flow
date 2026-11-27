@@ -17,13 +17,13 @@ import json
 import os
 import re
 import socket
-import subprocess
-import sys
 import threading
 import importlib.util
 from http.server import HTTPServer
 
 import pytest
+
+pytestmark = pytest.mark.slow
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS_DIR = os.path.join(REPO_ROOT, "scripts")

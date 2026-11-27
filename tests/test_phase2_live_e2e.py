@@ -1,66 +1,31 @@
 import os
 import shutil
 import subprocess
-import sys
-import tempfile
-import time
-from typing import Any, Dict, List, Optional, Tuple
 import pytest
 
 from scripts._lib.core.adapter_manifest import (
-    AdapterManifest,
-    AuthBoundaryType,
-    BillingBoundaryType,
-    ExecutionMode,
-    HostSurface,
-    PlatformVerification,
     VerificationLevel,
 )
-from scripts._lib.core.adapter_registry import AdapterRegistry, AdapterResolutionRequest, ResolutionStatus
+from scripts._lib.core.adapter_registry import AdapterRegistry
 from scripts._lib.core.agent_schema import (
     AgentHandle,
-    AgentInvalidHandleError,
     AgentNotSupportedError,
-    AgentRequest,
     AgentResult,
     AgentStatus,
-    CapabilitySupport,
-    ConfirmationRequest,
-    ConfirmationResult,
-    HostCapabilities,
 )
-from scripts._lib.core.evidence_gate import EvidenceGate, EvidenceValidationContext
-from scripts._lib.core.evidence_schema import (
-    ArtifactRecord,
-    EvidenceError,
-    EvidenceGateError,
-    EvidenceMetadata,
-    EvidenceRecord,
-    EvidenceType,
-)
+from scripts._lib.core.evidence_gate import EvidenceGate
 from scripts._lib.core.evidence_store import EvidenceStore
-from scripts._lib.core.orchestrator import Orchestrator, TaskExecutionSession
+from scripts._lib.core.orchestrator import Orchestrator
 from scripts._lib.core.orchestrator_schema import (
     BuilderToReviewerHandover,
-    DefectRejectionHandover,
-    DualHostVerificationResult,
-    DualHostVerificationStatus,
-    OrchestrationError,
-    OrchestrationGateError,
-    OrchestrationMode,
-    OrchestrationRole,
     OrchestrationSecurityError,
-    OrchestrationSessionIsolationError,
-    OrchestrationState,
     OrchestrationStateError,
-    ReviewerToQAHandover,
     UserAcceptanceDecision,
-    UserAcceptanceRequest,
 )
 from scripts._lib.hosts.antigravity_adapter import AntigravityAdapter, create_antigravity_manifest
 from scripts._lib.hosts.codex_cli_adapter import CodexCliAdapter, create_codex_cli_manifest
 import scripts.run_phase2_live_e2e as live_e2e_module
-from scripts.run_phase2_live_e2e import run_phase2_live_e2e_pipeline, detect_antigravity_cli
+from scripts.run_phase2_live_e2e import run_phase2_live_e2e_pipeline
 
 _REAL_RESOLVE_GIT_CONTEXT = live_e2e_module._resolve_authoritative_git_context
 
@@ -129,6 +94,7 @@ def process_guard(monkeypatch):
     monkeypatch.setattr(subprocess, "run", guarded_run)
 
 
+@pytest.mark.slow
 def test_live_e2e_blocked_when_unreachable(tmp_path, monkeypatch):
     """When Antigravity is unreachable (timeout/EOF), pipeline must fail closed as BLOCKED and remain STATIC_ONLY."""
     def mock_detect():
@@ -147,6 +113,7 @@ def test_live_e2e_blocked_when_unreachable(tmp_path, monkeypatch):
     assert res.real_host_invocations == {}
 
 
+@pytest.mark.slow
 def test_live_e2e_dispatch_flow_and_upgrade(tmp_path, monkeypatch):
     """When Antigravity is authenticated and dispatches successfully, pipeline upgrades to CLI_VERIFIED and halts at PENDING_USER_ACCEPTANCE."""
     def mock_detect():
@@ -260,6 +227,7 @@ def test_live_e2e_dispatch_flow_and_upgrade(tmp_path, monkeypatch):
     assert len(res.evidence_ids) == 3
 
 
+@pytest.mark.slow
 def test_live_e2e_anti_crossover_isolation(tmp_path):
     """Verify that sessions across different projects, billing contexts, and handles are strictly blocked."""
     store_dir = str(tmp_path / "evi_store")
@@ -279,7 +247,7 @@ def test_live_e2e_anti_crossover_isolation(tmp_path):
     orchestrator = Orchestrator(registry=registry, evidence_store=store, evidence_gate=gate, project_root=str(tmp_path))
 
     # Start builder with tenant A
-    session = orchestrator.start_builder(
+    _session = orchestrator.start_builder(
         task_id="T_ISO_001",
         project_id="proj_tenant_a",
         branch="feature/iso",
@@ -377,7 +345,7 @@ def test_user_acceptance_cannot_auto_complete(tmp_path):
 
     orchestrator = Orchestrator(registry=registry, evidence_store=store, evidence_gate=gate, project_root=str(tmp_path))
 
-    session = orchestrator.start_builder(
+    _session = orchestrator.start_builder(
         task_id="T_NO_AUTO_001",
         project_id="proj_x",
         branch="feature/x",

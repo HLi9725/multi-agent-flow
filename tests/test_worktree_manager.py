@@ -1,26 +1,25 @@
 import os
 import subprocess
 import pytest
-import time
-import shutil
 import json
 import copy
-import stat
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
 from scripts._lib.core.worktree_schema import (
-    WorktreeRequest, WorktreeDescriptor, WorktreeStatus,
-    WorktreeError, WorktreeSecurityError, WorktreeGitError
+    WorktreeRequest, WorktreeDescriptor, WorktreeError, WorktreeSecurityError, WorktreeGitError
 )
 from scripts._lib.core.worktree_manager import WorktreeManager
 import scripts._lib.core.worktree_manager as worktree_manager_module
+from yy_git_seed import materialize_git_seed
+
+pytestmark = pytest.mark.slow
 
 @pytest.fixture
 def test_repo(tmp_path):
     repo_dir = tmp_path / "target_repo"
     repo_dir.mkdir()
-    subprocess.run(["git", "init"], cwd=str(repo_dir), check=True)
+    materialize_git_seed(repo_dir)
     (repo_dir / "init.txt").write_text("init")
     subprocess.run(["git", "add", "init.txt"], cwd=str(repo_dir), check=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo_dir), check=True)
@@ -212,7 +211,7 @@ def test_distinct_clones_distinct_identity(tmp_path):
     repo_b = tmp_path / "clone_b"
     for r in [repo_a, repo_b]:
         r.mkdir()
-        subprocess.run(["git", "init"], cwd=str(r), check=True)
+        materialize_git_seed(r)
         (r / "init.txt").write_text("common_content")
         subprocess.run(["git", "add", "init.txt"], cwd=str(r), check=True)
         subprocess.run(["git", "commit", "-m", "init"], cwd=str(r), check=True)
@@ -260,7 +259,7 @@ def test_concurrency_collision(manager, test_repo):
 def test_spaces_in_path(tmp_path):
     repo_dir = tmp_path / "my target repo"
     repo_dir.mkdir()
-    subprocess.run(["git", "init"], cwd=str(repo_dir), check=True)
+    materialize_git_seed(repo_dir)
     (repo_dir / "init.txt").write_text("init")
     subprocess.run(["git", "add", "init.txt"], cwd=str(repo_dir), check=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo_dir), check=True)
@@ -739,13 +738,13 @@ def test_dual_repo_identity_binding(tmp_path):
     repo_b = tmp_path / "repo_b"
     for r in [repo_a, repo_b]:
         r.mkdir()
-        subprocess.run(["git", "init"], cwd=str(r), check=True)
+        materialize_git_seed(r)
         (r / "init.txt").write_text("common_content")
         subprocess.run(["git", "add", "init.txt"], cwd=str(r), check=True)
         subprocess.run(["git", "commit", "-m", "init"], cwd=str(r), check=True)
 
     commit_a = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo_a), stdout=subprocess.PIPE, text=True).stdout.strip()
-    commit_b = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo_b), stdout=subprocess.PIPE, text=True).stdout.strip()
+    _commit_b = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo_b), stdout=subprocess.PIPE, text=True).stdout.strip()
 
     controlled_root = tmp_path / "shared_controlled_root"
     controlled_root.mkdir()

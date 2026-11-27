@@ -22,6 +22,8 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 
 import pytest
 
+pytestmark = pytest.mark.slow
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 _spec = importlib.util.spec_from_file_location(
