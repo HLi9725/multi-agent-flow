@@ -171,7 +171,7 @@ def bind_workflow_policy(runner: Any, spec: TaskExecutionSpec, checkpoint: Runne
 
 
 def runner_options(spec: TaskExecutionSpec) -> Dict[str, Any]:
-    from .production_runner import _execution_options_from_spec
+    from .runner_stage import _execution_options_from_spec
     return _execution_options_from_spec(spec)
 
 
@@ -301,7 +301,7 @@ def _lite_command_failure_kind(command: str, exit_code: int, output: str) -> str
     ``pass`` is exit 0. ``environment`` pauses the check stage. ``business``
     returns the original task to Builder. Exit code alone is not the rule.
     """
-    from .production_runner import (
+    from .runner_commands import (
         _is_known_test_infrastructure_failure,
         _is_repairable_test_failure,
     )
@@ -331,7 +331,7 @@ def _redact_check_output(runner, text: str) -> str:
 
 
 def _run_lite_command(argv: Sequence[str], cwd: str, timeout: float) -> subprocess.CompletedProcess:
-    from .production_runner import _build_qa_subprocess_env
+    from .runner_commands import _build_qa_subprocess_env
 
     try:
         return subprocess.run(
@@ -370,7 +370,7 @@ def _collect_runner_checks(runner, spec, worktree: str, candidate: str):
     Returns the canonical check object plus redacted command evidence. The
     canonical object stays free of logs so Verifier citations do not change.
     """
-    from .production_runner import (
+    from .runner_commands import (
         _summarize_qa_command_output,
         _validate_qa_test_command,
     )
@@ -505,7 +505,7 @@ def apply_lightweight(
         )
     environment = [item for item in command_evidence if item.get("failure_kind") == "environment"]
     if environment:
-        from .production_runner import _compact_test_diagnostics
+        from .runner_commands import _compact_test_diagnostics
         detail = "\n".join(
             str(item.get("findings") or "") for item in _compact_test_diagnostics(environment)
         ).strip()
@@ -562,7 +562,7 @@ def _fail_lite_checks(
     runner_checks, command_evidence=(),
 ):
     """Return a confirmed check failure to Builder. Do not ask the Verifier what it means."""
-    from .production_runner import _derive_command_failure_defects
+    from .runner_commands import _derive_command_failure_defects
 
     summary = _check_failure_summary(runner_checks)
     diagnostics = [
@@ -650,7 +650,7 @@ def _remember(spec: TaskExecutionSpec, checkpoint: RunnerCheckpoint, policy: Map
 
 def _finish_docs(runner, spec, checkpoint, policy, files, candidate_commit, evidence_ids, board_status):
     from .agent_schema import HostCapabilities
-    from .production_runner import _extract_capabilities_extra
+    from .runner_stage import _extract_capabilities_extra
     ok, errors = assess_docs(files)
     if not ok:
         message = "文档必要检查未通过，不能短链: " + "; ".join(errors)
@@ -889,7 +889,7 @@ def _finish_lite(
 
 def _verifier_evidence(spec, candidate, session_id, result, handle, adapter, decision, evidence_ids, runner_checks=None, report=None):
     caps = adapter.detect_capabilities()
-    from .production_runner import _extract_capabilities_extra, _extract_real_invocation_id
+    from .runner_stage import _extract_capabilities_extra, _extract_real_invocation_id
     invocation = _extract_real_invocation_id(result, handle) or f"inv_verifier_{int(time.time() * 1000)}"
     evidence_id = f"evi_verifier_{spec.task_id.lower()}_{int(time.time() * 1000)}"
     meta = EvidenceMetadata(

@@ -28,14 +28,13 @@ from .adapter_manifest import (
     VerificationLevel,
 )
 from .adapter_registry import AdapterRegistry
-from .builder_git import assert_safe_index, candidate_paths, stage_candidate, workspace_fingerprint
+from .builder_git import candidate_paths, workspace_fingerprint
 from .agent_schema import (
     AgentHandle,
     AgentPermissionRequiredError,
     AgentRequest,
     AgentResult,
     AgentStatus,
-    AgentTimeoutError,
     ConfirmationResult,
     HostCapabilities,
 )
@@ -74,6 +73,21 @@ from .worktree_schema import WorktreeRequest
 from ..hosts.antigravity_adapter import AntigravityAdapter, create_antigravity_manifest
 from ..hosts.codex_cli_adapter import CodexCliAdapter, create_codex_cli_manifest
 
+from . import runner_git as _runner_git
+from . import runner_stage as _runner_stage
+from .runner_git import (
+    _RUNNER_CONTROL_PATHSPECS as _RUNNER_CONTROL_PATHSPECS,
+    _builder_candidate_status as _builder_candidate_status,
+    _porcelain_z_paths as _porcelain_z_paths,
+)
+from .runner_stage import (
+    ProductionRunnerError,
+    RunnerCancelledError,
+    _execution_options_from_spec as _execution_options_from_spec,
+    _extract_capabilities_extra as _extract_capabilities_extra,
+    _extract_real_invocation_id as _extract_real_invocation_id,
+    session_belongs_to_task as session_belongs_to_task,
+)
 from . import runner_parsers as _runner_parsers
 from .runner_commands import (
     ALLOWED_TEST_BINARIES as ALLOWED_TEST_BINARIES,
@@ -107,38 +121,6 @@ from .runner_parsers import (
     _validate_qa_schema_builtin as _validate_qa_schema_builtin,
     _validate_reviewer_schema_builtin as _validate_reviewer_schema_builtin,
 )
-
-
-_RUNNER_CONTROL_PATHSPECS = (
-    ".",
-    ":(exclude,glob)user_data/board.json*",
-    ":(exclude,glob)user_data/locks/**",
-    ":(exclude,glob)user_data/logs/**",
-    ":(exclude)config/workflow.config.yaml",
-    ":(exclude,glob).yy-flow/**",
-    ":(exclude,glob).yy-flow/user_data/board.json*",
-    ":(exclude,glob).yy-flow/user_data/locks/**",
-    ":(exclude,glob).yy-flow/user_data/logs/**",
-    ":(exclude,glob).yy-flow/runner_checkpoints/**",
-    ":(exclude,glob).yy-flow/runner_evidence/**",
-    ":(exclude,glob).yy-flow/runner_artifacts/**",
-    ":(exclude,glob)workflow_policies/**",
-    ":(exclude,glob).yy-flow/workflow_policies/**",
-)
-
-
-def _builder_candidate_status(worktree_dir: str) -> str:
-    """Return only business-code dirtiness, excluding Runner control data."""
-    return subprocess.check_output(
-        [
-            "git", "status", "--porcelain=v1", "--untracked-files=all", "--",
-            *_RUNNER_CONTROL_PATHSPECS,
-        ],
-        cwd=worktree_dir,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    ).rstrip("\r\n")
 
 
 def _interrupted_builder_recovery_eligible(checkpoint: RunnerCheckpoint) -> bool:
@@ -220,40 +202,6 @@ def _qa_fail_from_runner_command_evidence(
     )
 
 
-def _extract_capabilities_extra(caps: Any) -> Dict[str, Any]:
-    if not caps:
-        return {}
-    extra: Dict[str, Any] = {}
-    for k, v in caps.__dict__.items():
-        if k != "extra":
-            extra[f"capability_{k}"] = v
-    return extra
-
-
-def _extract_real_invocation_id(result: AgentResult, handle: AgentHandle, *, diagnostic_only: bool = False) -> Optional[str]:
-    """Extract bound identity; failed-turn identity is diagnostic only, never success Evidence."""
-    if not isinstance(result, AgentResult) or not isinstance(handle, AgentHandle):
-        return None
-    if result.status != AgentStatus.SUCCESS and not diagnostic_only:
-        return None
-    if result.session_id != handle.session_id:
-        return None
-    if not result.is_real_host or not handle.is_real_host:
-        return None
-
-    if getattr(result, "host_invocation_id", None):
-        return str(result.host_invocation_id).strip()
-
-    if getattr(result, "partial_results", None):
-        for pr in result.partial_results:
-            if hasattr(pr, "get"):
-                inv = pr.get("invocation_id") or pr.get("host_invocation_id")
-                if inv:
-                    return str(inv).strip()
-
-    return None
-
-
 def create_default_registry(context_id: str = "prod_runner") -> AdapterRegistry:
     """创建并预注册默认 Codex 与 Antigravity 适配器的注册表"""
     reg = AdapterRegistry(context_id=context_id)
@@ -308,76 +256,6 @@ def lite_builder_rejection_skips_user_recovery(
 ) -> bool:
     """Lite 检查/Verifier 退回不是用户验收的 REJECTION_PENDING 写前日志。"""
     return current_role == "BUILDER" and not pending_mcp and board_status != "已完成"
-
-
-def session_belongs_to_task(session_id: str, task_id: str) -> bool:
-    """任务编号按标识边界匹配，取消 T1 不得命中 T10。"""
-    if not session_id or not task_id:
-        return False
-    return re.search(
-        rf"(?i)(?<![A-Za-z0-9]){re.escape(task_id)}(?![A-Za-z0-9])",
-        session_id,
-    ) is not None
-
-
-def _porcelain_z_paths(blob: str) -> List[str]:
-    """解析 `git status --porcelain -z`。重命名记录包含旧路径和新路径。"""
-    parts = (blob or "").split("\0")
-    paths: List[str] = []
-    index = 0
-    while index < len(parts):
-        entry = parts[index]
-        index += 1
-        if not entry:
-            continue
-        status = entry[:2]
-        path = entry[3:] if len(entry) >= 4 else ""
-        if status[:1] in {"R", "C"}:
-            new_path = parts[index] if index < len(parts) else ""
-            index += 1
-            if path:
-                paths.append(path)
-            if new_path:
-                paths.append(new_path)
-            continue
-        if path:
-            paths.append(path)
-    return paths
-
-
-def _execution_options_from_spec(spec: TaskExecutionSpec) -> Dict[str, Any]:
-    """Persist effective runtime choices so resume cannot silently change hosts or gates."""
-    options = {
-        "builder_adapter_id": spec.builder_adapter_id,
-        "reviewer_adapter_id": spec.reviewer_adapter_id,
-        "qa_adapter_id": spec.qa_adapter_id,
-        "workspace_mode": spec.workspace_mode,
-        "worktree_root": spec.worktree_root,
-        "test_commands": list(spec.test_commands),
-        "builder_timeout_seconds": spec.builder_timeout_seconds,
-        "reviewer_timeout_seconds": spec.reviewer_timeout_seconds,
-        "qa_timeout_seconds": spec.qa_timeout_seconds,
-        "max_review_cycles": spec.max_review_cycles,
-        "max_qa_cycles": spec.max_qa_cycles,
-        "max_total_attempts": spec.max_total_attempts,
-        "total_wall_clock_timeout_seconds": spec.total_wall_clock_timeout_seconds,
-        "host_transient_max_retries": spec.host_transient_max_retries,
-        "host_transient_retry_base_seconds": spec.host_transient_retry_base_seconds,
-        "host_transient_retry_max_seconds": spec.host_transient_retry_max_seconds,
-        "cursor_model": spec.cursor_model,
-        "cursor_api_key_env": spec.cursor_api_key_env,
-        "cursor_runtime": spec.cursor_runtime,
-        "parallel_prerun": bool(spec.parallel_prerun),
-    }
-    if spec.workflow_policy_payload:
-        payload = dict(spec.workflow_policy_payload)
-        options["workflow_policy"] = payload
-        options["workflow_profile"] = spec.workflow_profile or payload.get("profile_id")
-    elif spec.workflow_profile:
-        options["workflow_profile"] = spec.workflow_profile
-    if spec.workflow_downgrade_authorization:
-        options["workflow_downgrade_authorization"] = spec.workflow_downgrade_authorization
-    return options
 
 
 def _execution_spec_snapshot(spec: TaskExecutionSpec) -> Dict[str, Any]:
@@ -645,14 +523,6 @@ def _user_confirmations_for_decision(store, candidate: str, runner_id: str, exte
     return found
 
 
-class ProductionRunnerError(Exception):
-    pass
-
-
-class RunnerCancelledError(ProductionRunnerError):
-    pass
-
-
 class ProductionRunner:
     """通用生产级自动编排 Runner 内核"""
 
@@ -723,192 +593,13 @@ class ProductionRunner:
         if callable(recorder):
             recorder(request)
 
-    def _wait_retry_delay(self, task_id: str, delay_seconds: float) -> None:
-        """Wait for a host retry while remaining responsive to cancellation."""
-        deadline = time.monotonic() + max(0.0, delay_seconds)
-        while time.monotonic() < deadline:
-            if self._is_cancellation_requested(task_id):
-                raise RunnerCancelledError(f"Task {task_id} cancelled during host retry backoff")
-            time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+    def _wait_retry_delay(self, *args, **kwargs):
+        return _runner_stage._wait_retry_delay(self, *args, **kwargs)
 
-    def _dispatch_with_transient_host_retries(
-        self,
-        *,
-        adapter: Any,
-        request: AgentRequest,
-        task_id: str,
-        state: str,
-        role: str,
-        timeout_seconds: float,
-        checkpoint: RunnerCheckpoint,
-        spec: TaskExecutionSpec,
-        retry_guard: Optional[Callable[[], bool]] = None,
-    ) -> Tuple[AgentHandle, AgentResult, AgentRequest, RunnerCheckpoint]:
-        """Dispatch one semantic role turn with bounded infrastructure retries.
 
-        Only explicit transient service/transport failures are retried.  Each
-        retry gets a fresh host session identity, is persisted for audit, and
-        does not consume Builder/Reviewer/QA business cycles.  Builder callers
-        provide a guard so an ambiguous partial workspace mutation can never be
-        replayed automatically.
-        """
-        current_request = request
-        retry_index = 0
-        max_retries = int(spec.host_transient_max_retries)
-        while True:
-            handle: Optional[AgentHandle] = None
-            result: Optional[AgentResult] = None
-            failure: Optional[BaseException] = None
-            try:
-                self._record_pre_granted_approval(
-                    adapter,
-                    current_request,
-                    bool(current_request.extra_context.get("pre_granted_approval")),
-                )
-                handle = adapter.dispatch_agent(current_request)
-                if role == "BUILDER" and hasattr(adapter, "get_agent_id"):
-                    try:
-                        h_agent_id = adapter.get_agent_id(handle)
-                        if h_agent_id and getattr(checkpoint, "builder_session_id", None) != h_agent_id:
-                            checkpoint = replace(checkpoint, builder_session_id=h_agent_id)
-                            self.checkpoint_store.save_checkpoint(checkpoint)
-                    except Exception:
-                        pass
-                with self._lock:
-                    self._active_handles[task_id] = handle
-                result = self._wait_for_result_cancellable(
-                    adapter,
-                    handle,
-                    timeout_seconds=timeout_seconds,
-                    task_id=task_id,
-                )
-            except (RunnerCancelledError, AgentPermissionRequiredError):
-                raise
-            except Exception as exc:
-                failure = exc
-            finally:
-                with self._lock:
-                    self._active_handles.pop(task_id, None)
+    def _dispatch_with_transient_host_retries(self, *args, **kwargs):
+        return _runner_stage._dispatch_with_transient_host_retries(self, *args, **kwargs)
 
-            retry_kind = _transient_host_failure_kind(failure or result)
-            proposed_delay = min(
-                float(spec.host_transient_retry_max_seconds),
-                float(spec.host_transient_retry_base_seconds) * (2 ** retry_index),
-            )
-            can_retry = retry_kind is not None and retry_index < max_retries
-            blocked_outcome: Optional[str] = None
-            if can_retry and retry_guard is not None and not retry_guard():
-                can_retry = False
-                blocked_outcome = "TRANSIENT_RETRY_BLOCKED_WORKSPACE_CHANGED"
-            started_at, elapsed_base = self._run_timing.get(
-                task_id,
-                (time.time(), checkpoint.active_elapsed_seconds),
-            )
-            active_elapsed = max(
-                checkpoint.active_elapsed_seconds,
-                elapsed_base + max(0.0, time.time() - started_at),
-            )
-            remaining_wall_clock = max(
-                0.0,
-                float(spec.total_wall_clock_timeout_seconds) - active_elapsed,
-            )
-            if can_retry and proposed_delay >= remaining_wall_clock:
-                can_retry = False
-                blocked_outcome = "TRANSIENT_RETRY_BLOCKED_WALL_CLOCK_BUDGET"
-
-            if not can_retry:
-                if blocked_outcome:
-                    history = list(checkpoint.host_attempt_history)
-                    history.append({
-                        "role": role,
-                        "session_id": current_request.session_id,
-                        "host_invocation_id": (
-                            _extract_real_invocation_id(result, handle)
-                            if result is not None and handle is not None else None
-                        ),
-                        "outcome": blocked_outcome,
-                        "failure_kind": retry_kind,
-                        "created_at": time.time(),
-                    })
-                    checkpoint = replace(
-                        checkpoint,
-                        active_elapsed_seconds=active_elapsed,
-                        host_attempt_history=tuple(history[-32:]),
-                        updated_at=time.time(),
-                    )
-                    self.checkpoint_store.save_checkpoint(checkpoint)
-                if failure is not None:
-                    raise failure
-                if handle is None or result is None:
-                    raise ProductionRunnerError("Host dispatch produced no handle or result")
-                return handle, result, current_request, checkpoint
-
-            if handle is not None and failure is not None:
-                try:
-                    cancelled = adapter.cancel_agent(handle)
-                    if cancelled is False:
-                        raise ProductionRunnerError("Host did not acknowledge cancellation")
-                except Exception as cleanup_error:
-                    raise ProductionRunnerError(
-                        "Cannot confirm failed host cancellation; refusing overlapping retry"
-                    ) from cleanup_error
-
-            retry_index += 1
-            delay = proposed_delay
-            invocation_id = (
-                _extract_real_invocation_id(result, handle)
-                if result is not None and handle is not None else None
-            )
-            history = list(checkpoint.host_attempt_history)
-            history.append({
-                "role": role,
-                "session_id": current_request.session_id,
-                "host_invocation_id": invocation_id,
-                "outcome": "TRANSIENT_HOST_RETRY",
-                "failure_kind": retry_kind,
-                "retry_index": retry_index,
-                "delay_seconds": delay,
-                "created_at": time.time(),
-            })
-            new_session_id = (
-                f"{request.session_id}_hostretry{retry_index}_{int(time.time() * 1000)}"
-            )
-            session_field = {
-                "BUILDER": "builder_session_id",
-                "REVIEWER": "reviewer_session_id",
-                "QA": "qa_session_id",
-                "VERIFIER": "verifier_session_id",
-            }[role]
-            checkpoint = replace(
-                checkpoint,
-                **{
-                    session_field: new_session_id,
-                    "active_elapsed_seconds": active_elapsed,
-                    "host_attempt_history": tuple(history[-32:]),
-                    "last_error": None,
-                    "updated_at": time.time(),
-                },
-            )
-            self.checkpoint_store.save_checkpoint(checkpoint)
-            self._emit_progress(
-                task_id=task_id,
-                state=state,
-                role=role,
-                event="host_transient_retrying",
-                message=(
-                    f"Transient host failure ({retry_kind}); retry "
-                    f"{retry_index}/{max_retries} after {delay:g}s"
-                ),
-            )
-            self._wait_retry_delay(task_id, delay)
-            current_request = replace(
-                current_request,
-                session_id=new_session_id,
-                prompt=current_request.prompt.replace(
-                    current_request.session_id,
-                    new_session_id,
-                ),
-            )
 
     def _synchronize_failed_result_checkpoint(self, result: RunnerResult) -> RunnerResult:
         """Keep a failed/paused Runner result and its durable checkpoint consistent.
@@ -951,51 +642,13 @@ class ProductionRunner:
             evidence_ids=result.evidence_ids or checkpoint.evidence_ids,
         )
 
-    def _sanitize_diagnostic(self, value: Any, limit: int = 4000) -> str:
-        text = "" if value is None else str(value)
-        try:
-            if self.evidence_store is not None:
-                text = self.evidence_store._mask_text(text)
-        except Exception:
-            text = "***MASKED***"
-        text = re.sub(
-            r"(?i)(authorization|cookie|password|secret|api[_-]?key|access[_-]?token)\s*[:=]\s*\S+",
-            r"\1=***MASKED***",
-            text,
-        )
-        return text[-limit:]
+    def _sanitize_diagnostic(self, *args, **kwargs):
+        return _runner_stage._sanitize_diagnostic(self, *args, **kwargs)
 
-    def _status_approval_diagnostics(self, diagnostics: Mapping[str, Any]) -> Dict[str, Any]:
-        """Expose actionable denial metadata without replaying persisted host transcripts."""
-        if not diagnostics:
-            return {}
-        result: Dict[str, Any] = {}
-        for key in (
-            "host_session_id",
-            "host_invocation_id",
-            "host_exit_code",
-            "denied_command",
-            "host_message",
-        ):
-            if key not in diagnostics:
-                continue
-            value = diagnostics[key]
-            result[key] = value if key == "host_exit_code" else self._sanitize_diagnostic(value, 1000)
-        denied_actions = diagnostics.get("denied_actions", ())
-        if isinstance(denied_actions, (list, tuple)):
-            result["denied_actions"] = [
-                {
-                    "action": self._sanitize_diagnostic(item.get("action"), 200),
-                    "display_name": self._sanitize_diagnostic(item.get("display_name"), 200),
-                }
-                for item in denied_actions
-                if isinstance(item, Mapping)
-            ]
-        tool_events = diagnostics.get("tool_events")
-        if tool_events:
-            result["tool_events_persisted"] = True
-            result["tool_events_stored_chars"] = len(str(tool_events))
-        return result
+
+    def _status_approval_diagnostics(self, *args, **kwargs):
+        return _runner_stage._status_approval_diagnostics(self, *args, **kwargs)
+
 
     def _execute_with_checkpoint_guard(self, *args: Any, **kwargs: Any) -> RunnerResult:
         """Run the state machine and durably reconcile every normal exception."""
@@ -1012,128 +665,17 @@ class ProductionRunner:
             )
         return self._synchronize_failed_result_checkpoint(result)
 
-    def _permission_checkpoint(self, checkpoint, error):
-        """Persist bounded host diagnostics without treating permission retries as repairs."""
-        diagnostic = {}
-        for key, value in getattr(error, 'diagnostics', {}).items():
-            if key == 'host_exit_code' and isinstance(value, int):
-                diagnostic[key] = value
-            elif key == 'denied_actions' and isinstance(value, (list, tuple)):
-                diagnostic[key] = tuple({
-                    'action': self._sanitize_diagnostic(item.get('action'), 200),
-                    'display_name': self._sanitize_diagnostic(item.get('display_name'), 200),
-                } for item in value if isinstance(item, Mapping))
-            else:
-                # Full tool streams stay bounded; the actionable denial fields
-                # above remain structured and queryable.
-                diagnostic[key] = self._sanitize_diagnostic(value, 12000 if key == 'tool_events' else 4000)
-        for key in tuple(diagnostic):
-            if isinstance(diagnostic[key], str):
-                diagnostic[key] = re.sub(r'--dangerously-skip-permissions', '[blocked bypass suggestion]', diagnostic[key])
-        return replace(checkpoint,
-            total_attempts=max(0, checkpoint.total_attempts - 1),
-            approval_attempts=checkpoint.approval_attempts + 1,
-            approval_diagnostics=diagnostic,
-            review_cycle=max(0, checkpoint.review_cycle - (checkpoint.current_role == 'REVIEWER')),
-            qa_cycle=max(0, checkpoint.qa_cycle - (checkpoint.current_role == 'QA')),
-        )
+    def _permission_checkpoint(self, *args, **kwargs):
+        return _runner_stage._permission_checkpoint(self, *args, **kwargs)
 
-    def _is_cancellation_requested(self, task_id: str) -> bool:
-        try:
-            data = self.checkpoint_store.query_status(task_id)
-        except Exception:
-            return False
-        return bool(data and data.get("state") == RunnerState.CANCELLED.value)
 
-    def _wait_for_result_cancellable(
-        self,
-        adapter: Any,
-        handle: AgentHandle,
-        timeout_seconds: float,
-        task_id: str,
-    ) -> AgentResult:
-        """在原 Runner 进程中轮询跨进程取消标记，并由持有真实句柄的 Adapter 取消 Host。"""
-        result_box: Dict[str, Any] = {}
-        done = threading.Event()
+    def _is_cancellation_requested(self, *args, **kwargs):
+        return _runner_stage._is_cancellation_requested(self, *args, **kwargs)
 
-        def _wait() -> None:
-            try:
-                result_box["result"] = adapter.wait_for_result(handle, timeout_seconds=timeout_seconds)
-            except BaseException as exc:
-                result_box["error"] = exc
-            finally:
-                done.set()
 
-        timeout_seconds = max(0.001, float(timeout_seconds))
-        session_name = handle.session_id.lower()
-        role = (
-            "VERIFIER" if "verifier" in session_name
-            else "REVIEWER" if "reviewer" in session_name
-            else "QA" if "qa" in session_name
-            else "BUILDER"
-        )
-        state = {
-            "VERIFIER": RunnerState.VERIFYING.value,
-            "REVIEWER": RunnerState.REVIEWING.value,
-            "QA": RunnerState.QA_TESTING.value,
-            "BUILDER": RunnerState.BUILDING.value,
-        }[role]
-        started_wait = time.monotonic()
-        next_progress = started_wait + 15.0
-        deadline = time.monotonic() + timeout_seconds
-        waiter = threading.Thread(target=_wait, name=f"yy-flow-wait-{task_id}", daemon=True)
-        waiter.start()
-        while not done.wait(min(0.1, max(0.001, deadline - time.monotonic()))):
-            if self._is_cancellation_requested(task_id):
-                try:
-                    adapter.cancel_agent(handle)
-                finally:
-                    raise RunnerCancelledError(f"Task {task_id} was cancelled by user command.")
-            now = time.monotonic()
-            if now >= next_progress:
-                elapsed = int(now - started_wait)
-                timing = self._run_timing.get(task_id)
-                if timing is not None:
-                    try:
-                        current = self.checkpoint_store.load_checkpoint(task_id)
-                        if current is not None:
-                            active = max(current.active_elapsed_seconds, timing[1] + max(0.0, time.time() - timing[0]))
-                            self.checkpoint_store.save_checkpoint(replace(
-                                current, active_elapsed_seconds=active, updated_at=time.time(),
-                            ))
-                    except Exception:
-                        adapter.cancel_agent(handle)
-                        raise
-                self._emit_progress(
-                    task_id=task_id,
-                    state=state,
-                    role=role,
-                    event="stage_waiting",
-                    message=(
-                        f"Waiting for {role} host session {handle.session_id}; "
-                        f"elapsed={elapsed}s; no completion event received yet"
-                    ),
-                )
-                next_progress = now + 15.0
-            if time.monotonic() >= deadline:
-                try:
-                    adapter.cancel_agent(handle)
-                finally:
-                    raise AgentTimeoutError(
-                        f"Host session '{handle.session_id}' exceeded Runner deadline after {timeout_seconds}s"
-                    )
+    def _wait_for_result_cancellable(self, *args, **kwargs):
+        return _runner_stage._wait_for_result_cancellable(self, *args, **kwargs)
 
-        if self._is_cancellation_requested(task_id):
-            try:
-                adapter.cancel_agent(handle)
-            finally:
-                raise RunnerCancelledError(f"Task {task_id} was cancelled by user command.")
-        if "error" in result_box:
-            raise result_box["error"]
-        result = result_box.get("result")
-        if not isinstance(result, AgentResult):
-            raise ProductionRunnerError("Host adapter returned an invalid AgentResult (Fail-Closed).")
-        return result
 
     def _do_state_transition(
         self,
@@ -1207,358 +749,29 @@ class ProductionRunner:
             return False, proc.stderr or proc.stdout
         return True, None
 
-    def _get_git_commit(self, worktree_dir: str) -> str:
-        """获取工作区当前 HEAD commit SHA"""
-        return subprocess.check_output(
-            ["git", "rev-parse", "HEAD"],
-            cwd=worktree_dir,
-            stderr=subprocess.DEVNULL,
-            encoding="utf-8",
-            errors="replace",
-        ).strip()
+    def _get_git_commit(self, *args, **kwargs):
+        return _runner_git._get_git_commit(*args, **kwargs)
 
-    def _find_bound_evidence(
-        self,
-        checkpoint: RunnerCheckpoint,
-        role: str,
-        candidate_commit: str,
-        transition_to: str,
-        spec: TaskExecutionSpec,
-    ) -> Optional[str]:
-        """Find durable, integrity-checked Evidence for one exact candidate."""
-        if self.evidence_store is None:
-            return None
-        for evidence_id in reversed(checkpoint.evidence_ids):
-            try:
-                record = self.evidence_store.read(evidence_id)
-            except Exception:
-                continue
-            meta = record.metadata
-            if (
-                meta.project_id == spec.project_id
-                and meta.task_id == spec.task_id
-                and meta.actor_role == role
-                and meta.transition_to == transition_to
-                and meta.is_real_host
-                and record.baseline_commit == spec.baseline_commit
-                and record.result_commit == candidate_commit
-            ):
-                extra = dict(meta.extra)
-                stored_contract = extra.get("contract_hash")
-                stored_acceptance = extra.get("acceptance_criteria_hash")
-                if stored_contract not in (None, spec.requirement_hash):
-                    continue
-                if stored_acceptance not in (None, spec.acceptance_criteria_hash):
-                    continue
-                return evidence_id
-        return None
 
-    def _build_reviewer_diff_bundle(
-        self,
-        worktree_dir: str,
-        baseline_commit: str,
-        candidate_commit: str,
-        max_chars: int = 180_000,
-    ) -> str:
-        """Build a bounded, immutable review payload without Reviewer tool access."""
-        if not re.fullmatch(r"[0-9a-fA-F]{40}", baseline_commit or ""):
-            raise ProductionRunnerError("Invalid baseline commit for Reviewer bundle (Fail-Closed).")
-        if not re.fullmatch(r"[0-9a-fA-F]{40}", candidate_commit or ""):
-            raise ProductionRunnerError("Invalid candidate commit for Reviewer bundle (Fail-Closed).")
+    def _find_bound_evidence(self, *args, **kwargs):
+        return _runner_stage._find_bound_evidence(self, *args, **kwargs)
 
-        stat = subprocess.check_output(
-            ["git", "-c", "core.quotepath=false", "diff", "--stat", baseline_commit, candidate_commit, "--"],
-            cwd=worktree_dir,
-            stderr=subprocess.STDOUT,
-            encoding="utf-8",
-            errors="replace",
-        ).strip()
-        patch = subprocess.check_output(
-            ["git", "-c", "core.quotepath=false", "diff", "--no-ext-diff", "--unified=40", baseline_commit, candidate_commit, "--"],
-            cwd=worktree_dir,
-            stderr=subprocess.STDOUT,
-            encoding="utf-8",
-            errors="replace",
-        )
-        changed_output = subprocess.check_output(
-            ["git", "-c", "core.quotepath=false", "diff", "-z", "--name-only", baseline_commit, candidate_commit, "--"],
-            cwd=worktree_dir,
-            stderr=subprocess.STDOUT,
-            encoding="utf-8",
-            errors="replace",
-        )
-        changed_files = tuple(part for part in changed_output.split("\0") if part.strip())
 
-        symbols = []
-        symbol_pattern = re.compile(
-            r"^\+\s*(?:(?:async\s+)?def|class|function|const|let|var)\s+([A-Za-z_$][\w$]*)",
-            re.MULTILINE,
-        )
-        for symbol in symbol_pattern.findall(patch):
-            if len(symbol) >= 4 and symbol not in symbols:
-                symbols.append(symbol)
-            if len(symbols) >= 20:
-                break
+    def _build_reviewer_diff_bundle(self, *args, **kwargs):
+        return _runner_git._build_reviewer_diff_bundle(*args, **kwargs)
 
-        reference_lines = []
-        for symbol in symbols:
-            proc = subprocess.run(
-                ["git", "-c", "core.quotepath=false", "grep", "-n", "-F", symbol, candidate_commit, "--"],
-                cwd=worktree_dir,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-            if proc.returncode not in (0, 1):
-                raise ProductionRunnerError(
-                    f"Unable to build Reviewer repository impact index for symbol '{symbol}'."
-                )
-            matches = [line for line in proc.stdout.splitlines() if line.strip()][:8]
-            if matches:
-                reference_lines.append(f"[{symbol}]\n" + "\n".join(matches))
 
-        surfaces = []
-        lower_paths = tuple(path.lower().replace("\\", "/") for path in changed_files)
-        if any("/api/" in f"/{path}" or "/schemas/" in f"/{path}" for path in lower_paths):
-            surfaces.append("API/schema changed: verify runtime API, persisted contract, generated SDK, and every caller.")
-        if any("/models/" in f"/{path}" or "migration" in path or "/database" in path for path in lower_paths):
-            surfaces.append("Model/database changed: verify migration, existing-data compatibility, indexes, and isolation.")
-        if any(path.endswith((".ts", ".tsx", ".js", ".jsx", ".vue")) for path in lower_paths):
-            surfaces.append("Frontend changed: verify production build, generated clients, routing, and visible error states.")
-        if any("auth" in path or "security" in path or "permission" in path for path in lower_paths):
-            surfaces.append("Security boundary changed: verify unauthenticated, unauthorized, and cross-user negative paths.")
-        if not surfaces:
-            surfaces.append("Trace every changed public symbol to unchanged callers and relevant regression tests.")
+    def _run_reviewer_security_scan(self, *args, **kwargs):
+        return _runner_git._run_reviewer_security_scan(self, *args, **kwargs)
 
-        impact = (
-            "CHANGED FILES:\n"
-            + ("\n".join(changed_files) or "(none)")
-            + "\n\nMANDATORY IMPACT CHECKS:\n- "
-            + "\n- ".join(surfaces)
-            + "\n\nREPOSITORY REFERENCE INDEX:\n"
-            + ("\n\n".join(reference_lines) or "(no changed public symbols detected)")
-        )
-        bundle = f"DIFF STAT:\n{stat or '(no stat)'}\n\n{impact}\n\nPATCH:\n{patch}"
-        if not patch.strip():
-            raise ProductionRunnerError("Reviewer bundle contains no candidate diff (Fail-Closed).")
-        if len(bundle) > max_chars:
-            artifact_dir = os.path.realpath(os.path.join(worktree_dir, ".yy-flow", "runner_artifacts"))
-            if os.path.commonpath([os.path.realpath(worktree_dir), artifact_dir]) != os.path.realpath(worktree_dir):
-                raise ProductionRunnerError("Reviewer artifact path escaped the worktree (Fail-Closed).")
-            os.makedirs(artifact_dir, exist_ok=True)
-            artifact_path = os.path.join(artifact_dir, f"review-{candidate_commit.lower()}.diff")
-            encoded = bundle.encode("utf-8")
-            tmp_path = artifact_path + f".{uuid.uuid4().hex}.tmp"
-            with open(tmp_path, "xb") as handle:
-                handle.write(encoded)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp_path, artifact_path)
-            return (
-                "LARGE DIFF NOTICE: the complete immutable bundle was not silently truncated.\n"
-                f"characters={len(bundle)} sha256={hashlib.sha256(encoded).hexdigest()}\n"
-                f"complete_artifact={artifact_path}\n"
-                "Use only read/search tools to inspect that artifact and the listed candidate files.\n\n"
-                f"DIFF STAT:\n{stat or '(no stat)'}\n\n{impact}"
-            )
-        return bundle
 
-    def _run_reviewer_security_scan(
-        self,
-        worktree_dir: str,
-        baseline_commit: str,
-        candidate_commit: str,
-        timeout_seconds: float = 120.0,
-    ) -> Dict[str, Any]:
-        """Run the Skill-owned scanner against the immutable candidate.
+    def _finalize_builder_candidate(self, *args, **kwargs):
+        return _runner_git._finalize_builder_candidate(self, *args, **kwargs)
 
-        Reviewer agents never execute a shell in managed mode.  Exit 0 is a
-        clean scan, exit 1 is a real candidate finding that the Reviewer must
-        reject, and every other outcome is infrastructure failure.
-        """
-        scanner = os.path.realpath(
-            os.path.join(os.path.dirname(__file__), "..", "..", "check_secrets.py")
-        )
-        if not os.path.isfile(scanner):
-            raise ProductionRunnerError(
-                f"Skill-owned security scanner is missing: {scanner} (Fail-Closed)."
-            )
-        command = [
-            sys.executable,
-            scanner,
-            "--project-root", worktree_dir,
-            "--baseline", baseline_commit,
-            "--candidate", candidate_commit,
-        ]
-        started = time.monotonic()
-        try:
-            proc = subprocess.run(
-                command,
-                cwd=worktree_dir,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=max(1.0, float(timeout_seconds)),
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise ProductionRunnerError(f"Security scanner could not execute: {exc}") from exc
-        scan_duration = max(0.0, time.monotonic() - started)
-        self._note_subprocess_time("check_secrets", scan_duration)
-        output = (proc.stdout or "") + (proc.stderr or "")
-        if proc.returncode not in (0, 1):
-            raise ProductionRunnerError(
-                f"Security scanner infrastructure failed with exit {proc.returncode}: "
-                f"{self._sanitize_diagnostic(output, 2000)}"
-            )
-        return {
-            "command": "check_secrets.py --project-root <workspace> --baseline <sha> --candidate <sha>",
-            "scanner_path": scanner,
-            "baseline_commit": baseline_commit,
-            "candidate_commit": candidate_commit,
-            "exit_code": proc.returncode,
-            "passed": proc.returncode == 0,
-            "output_hash": hashlib.sha256(output.encode("utf-8", errors="replace")).hexdigest(),
-            "output_excerpt": self._sanitize_diagnostic(output, 4000),
-            "duration_seconds": round(scan_duration, 3),
-        }
 
-    def _finalize_builder_candidate(
-        self,
-        worktree_dir: str,
-        baseline_commit: str,
-        previous_candidate_commit: Optional[str] = None,
-    ) -> str:
-        """将真实 Builder 已完成但未提交的隔离工作区变更固化为候选提交。
+    def _verify_qa_immutability(self, *args, **kwargs):
+        return _runner_git._verify_qa_immutability(*args, **kwargs)
 
-        仅当真实 Builder 已成功返回、HEAD 仍等于基线且工作区确有变更时
-        执行受控提交。已有候选提交却遗留脏文件、空变更、Git hook 失败
-        或提交后仍不干净都会 Fail-Closed。
-        """
-        head = self._get_git_commit(worktree_dir)
-        assert_safe_index(worktree_dir)
-        status = _builder_candidate_status(worktree_dir)
-
-        expected_start = previous_candidate_commit or baseline_commit
-        if head.lower() != expected_start.lower():
-            if status:
-                raise RuntimeError(
-                    "Builder created a candidate commit but left additional uncommitted changes (Fail-Closed)."
-                )
-            ancestry = subprocess.run(
-                ["git", "merge-base", "--is-ancestor", expected_start, head],
-                cwd=worktree_dir, capture_output=True,
-            )
-            if ancestry.returncode != 0:
-                raise RuntimeError("Builder candidate is not descended from the expected prior candidate (Fail-Closed).")
-            return head
-
-        if not status:
-            raise RuntimeError(
-                "Builder repair cycle produced no new candidate: no new commits or working-tree changes (Fail-Closed)."
-            )
-
-        stage_candidate(worktree_dir)
-
-        commit_proc = subprocess.run(
-            ["git", "commit", "-m", "feat(runner): 固化自动开发产物"],
-            cwd=worktree_dir,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        if commit_proc.returncode != 0:
-            raise RuntimeError(f"Failed to commit Builder changes: {commit_proc.stderr or commit_proc.stdout}")
-
-        candidate = self._get_git_commit(worktree_dir)
-        if candidate.lower() == expected_start.lower():
-            raise RuntimeError("Controlled Builder commit did not advance HEAD (Fail-Closed).")
-
-        remaining = _builder_candidate_status(worktree_dir)
-        if remaining:
-            raise RuntimeError("Builder worktree remained dirty after controlled commit (Fail-Closed).")
-        return candidate
-
-    def _verify_qa_immutability(self, worktree_dir: str, expected_candidate: str) -> Tuple[bool, Optional[str]]:
-        """严格核验 QA 前后源码不可变性（P1 门禁）"""
-        try:
-            head_commit = subprocess.check_output(
-                ["git", "rev-parse", "HEAD"],
-                cwd=worktree_dir,
-                stderr=subprocess.DEVNULL,
-                encoding="utf-8",
-                errors="replace",
-            ).strip()
-        except Exception as e:
-            return False, f"Failed to inspect HEAD in QA worktree: {e}"
-
-        if head_commit != expected_candidate:
-            return False, f"QA modified HEAD or committed code illegally (expected {expected_candidate}, got {head_commit})! Fail-Closed."
-
-        try:
-            diff_out = subprocess.check_output(
-                ["git", "diff", expected_candidate, "--", ".", ":(exclude,glob)user_data/board.json*", ":(exclude,glob)user_data/locks/**", ":(exclude,glob)user_data/logs/**", ":(exclude,glob).yy-flow/user_data/board.json*", ":(exclude,glob).yy-flow/user_data/locks/**", ":(exclude,glob).yy-flow/user_data/logs/**", ":(exclude,glob)workflow_policies/**", ":(exclude,glob).yy-flow/workflow_policies/**"],
-                cwd=worktree_dir,
-                stderr=subprocess.DEVNULL,
-                encoding="utf-8",
-                errors="replace",
-            ).strip()
-            if diff_out:
-                return False, f"QA modified tracked source code files relative to candidate commit! Fail-Closed. Diff: {diff_out[:200]}"
-        except Exception as e:
-            return False, f"Failed to check git diff in QA worktree: {e}"
-
-        try:
-            cached_diff = subprocess.check_output(
-                ["git", "diff", "--cached", "--", ".", ":(exclude,glob)user_data/board.json*", ":(exclude,glob)user_data/locks/**", ":(exclude,glob)user_data/logs/**", ":(exclude,glob).yy-flow/user_data/board.json*", ":(exclude,glob).yy-flow/user_data/locks/**", ":(exclude,glob).yy-flow/user_data/logs/**", ":(exclude,glob)workflow_policies/**", ":(exclude,glob).yy-flow/workflow_policies/**"],
-                cwd=worktree_dir,
-                stderr=subprocess.DEVNULL,
-                encoding="utf-8",
-                errors="replace",
-            ).strip()
-            if cached_diff:
-                return False, "QA staged modifications to index! Fail-Closed."
-        except Exception as e:
-            return False, f"Failed to check git cached diff in QA worktree: {e}"
-
-        ALLOWED_CACHE_COMPONENTS = {
-            ".pytest_cache",
-            "__pycache__",
-            ".coverage",
-            "htmlcov",
-            ".tox",
-            ".hypothesis",
-            "test-results",
-            "junit.xml",
-        }
-        try:
-            status_out = subprocess.check_output(
-                ["git", "-c", "core.quotepath=false", "status", "--porcelain", "-z", "--untracked-files=all"],
-                cwd=worktree_dir,
-                stderr=subprocess.DEVNULL,
-                encoding="utf-8",
-                errors="replace",
-            )
-            for file_rel in _porcelain_z_paths(status_out):
-                normalized_rel = file_rel.replace("\\", "/").rstrip("/")
-                path_parts = tuple(part for part in normalized_rel.split("/") if part)
-                is_runner_control = bool(re.match(
-                    r"^(?:\.yy-flow/)?(?:user_data/(?:board\.json|logs/|locks/)|runner_artifacts/|workflow_policies/)",
-                    normalized_rel,
-                ))
-                is_safe_cache = (
-                    is_runner_control
-                    or any(part in ALLOWED_CACHE_COMPONENTS for part in path_parts)
-                    or normalized_rel.endswith(".pyc")
-                )
-                if not is_safe_cache:
-                    return False, f"QA created or modified untracked/source file '{file_rel}'! Code immutability boundary violated! Fail-Closed."
-        except Exception as e:
-            return False, f"Failed to check git status in QA worktree: {e}"
-
-        return True, None
 
     def _parse_reviewer_structured_json(
         self,
