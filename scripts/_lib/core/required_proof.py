@@ -106,6 +106,8 @@ def parse_suite_counts(output: str) -> Dict[str, Any]:
             collected = sum(int(labeled.get(name) or 0) for name in ("passed", "failed", "errors", "skipped"))
     executed_parts = [counts[name] for name in ("passed", "failed", "errors") if counts.get(name) is not None]
     executed = sum(executed_parts) if executed_parts else None
+    if collected is None and executed is not None:
+        collected = executed + int(counts.get("skipped") or 0)
     return {
         "collected": collected,
         "executed": executed,

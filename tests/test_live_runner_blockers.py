@@ -101,3 +101,23 @@ def test_standard_resume_recognizes_existing_isolated_worktree(tmp_path: Path) -
     project.mkdir(parents=True)
     wt.mkdir(parents=True)
     assert os.path.normcase(os.path.realpath(str(wt))) != os.path.normcase(os.path.realpath(str(project)))
+
+
+def test_pytest_quiet_output_infers_collected_from_executed_and_skipped() -> None:
+    from scripts._lib.core.required_proof import freeze_required_proof, judge_required_proof, parse_suite_counts
+
+    parsed = parse_suite_counts("..\n2 passed in 0.03s\n")
+    assert parsed["executed"] == 2
+    assert parsed["collected"] == 2
+
+    frozen = freeze_required_proof(["AC-1"], ["python -m pytest test_backend.py -q"], candidate_commit="a" * 40)
+    verdict = judge_required_proof(
+        frozen,
+        [{"command": "python -m pytest test_backend.py -q", "exit_code": 0, "output": "..\n2 passed in 0.03s\n"}],
+        candidate_commit="a" * 40,
+    )
+    assert verdict["allowed"] is True
+
+    skipped_only = parse_suite_counts("s\n1 skipped in 0.01s\n")
+    assert skipped_only["executed"] is None
+    assert skipped_only["collected"] is None
