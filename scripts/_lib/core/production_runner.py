@@ -161,6 +161,39 @@ def _is_empty_host_completion(result: AgentResult) -> bool:
     return not str(result.output or "").strip() or result.output == "No output returned"
 
 
+_MANAGED_ANTIGRAVITY_AGENT_FILES = (
+    "flow-runner-builder.md",
+    "flow-runner-reviewer.md",
+    "flow-runner-qa.md",
+    "flow-runner-verifier.md",
+)
+
+
+def _sync_managed_antigravity_agents(project_root: str, worktree_dir: str) -> None:
+    """Ensure Runner-managed Antigravity profiles exist in an isolated branch worktree."""
+    src_roots = [os.path.join(project_root, ".agents", "agents")]
+    try:
+        skill_dir = paths.skill_root()
+        if skill_dir:
+            src_roots.append(os.path.join(skill_dir, ".agents", "agents"))
+    except Exception:
+        pass
+    dst_dir = os.path.join(worktree_dir, ".agents", "agents")
+    for filename in _MANAGED_ANTIGRAVITY_AGENT_FILES:
+        dst_file = os.path.join(dst_dir, filename)
+        if os.path.isfile(dst_file):
+            continue
+        for src_root in src_roots:
+            src_file = os.path.join(src_root, filename)
+            if os.path.isfile(src_file) and not os.path.islink(src_file):
+                os.makedirs(dst_dir, exist_ok=True)
+                with open(src_file, "rb") as reader:
+                    content = reader.read()
+                with open(dst_file, "wb") as writer:
+                    writer.write(content)
+                break
+
+
 def _qa_fail_from_runner_command_evidence(
     *, task_id: str, baseline_commit: str, candidate_commit: str,
     session_id: str, invocation_id: str, qa_request_id: str,
@@ -1045,7 +1078,20 @@ class ProductionRunner:
             registered = checkpoint.execution_options.get("workflow_policy") or {}
             if isinstance(registered, Mapping):
                 registered_mode = str(registered.get("execution_mode") or registered.get("profile_id") or "")
-        if registered_mode == "standard" and spec.workspace_mode != "branch":
+        resuming_isolated_worktree = (
+            existing_checkpoint is not None
+            and bool(existing_checkpoint.worktree_path)
+            and os.path.normcase(os.path.realpath(existing_checkpoint.worktree_path))
+            != os.path.normcase(
+                os.path.realpath(
+                    str(
+                        (existing_checkpoint.execution_spec_snapshot or {}).get("project_root")
+                        or project_root
+                    )
+                )
+            )
+        )
+        if registered_mode == "standard" and spec.workspace_mode != "branch" and not resuming_isolated_worktree:
             pause_message = (
                 "当前没有使用隔离 worktree，不满足不可变候选绑定，不能按 Standard 自动准出。"
                 "请改用隔离 worktree 或临时隔离分支；用户主工作区与主分支不会被自动提交。"
@@ -1063,6 +1109,21 @@ class ProductionRunner:
                 task_id,
                 message=pause_message,
             )
+        source_project_root = str(
+            (checkpoint.execution_spec_snapshot or {}).get("project_root") or project_root
+        )
+        if (
+            worktree_dir
+            and source_project_root
+            and os.path.normcase(os.path.realpath(worktree_dir))
+            != os.path.normcase(os.path.realpath(source_project_root))
+            and "antigravity" in {
+                spec.builder_adapter_id,
+                spec.reviewer_adapter_id,
+                spec.qa_adapter_id,
+            }
+        ):
+            _sync_managed_antigravity_agents(source_project_root, worktree_dir)
         self._emit_progress(
             task_id=task_id,
             state=RunnerState.WORKTREE_READY.value,
@@ -2174,7 +2235,11 @@ class ProductionRunner:
                     f"{json.dumps(reviewer_security_scan, ensure_ascii=False, indent=2)}\n\n"
                     "Review ONLY the immutable evidence below. You may use read/search tools solely for a "
                     "Runner-designated complete diff artifact or candidate files when the inline bundle says so. "
-                    "Do not invoke commands, browsers, write tools, subagents, or permission prompts.\n\n"
+                    "Do not invoke commands, browsers, write tools, subagents, or permission prompts.\n"
+                    "Stage boundary: Controlled test commands run in the subsequent QA stage AFTER Review passes. "
+                    "Do NOT reject a candidate solely because runtime test execution output is not yet present; "
+                    "verify code correctness, test coverage in the diff, and static acceptance criteria compliance, "
+                    "leaving runtime test execution verification to QA.\n\n"
                     f"{reviewer_diff_bundle}\n\n"
                     f"You MUST return ONLY a JSON object strictly matching this schema:\n"
                     f"```json\n"

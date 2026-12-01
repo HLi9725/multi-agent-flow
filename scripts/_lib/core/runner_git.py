@@ -33,6 +33,7 @@ _RUNNER_CONTROL_PATHSPECS = (
     ":(exclude,glob).yy-flow/runner_artifacts/**",
     ":(exclude,glob)workflow_policies/**",
     ":(exclude,glob).yy-flow/workflow_policies/**",
+    ":(exclude,glob).agents/agents/flow-runner-*.md",
 )
 
 
@@ -374,7 +375,7 @@ def _verify_qa_immutability(worktree_dir: str, expected_candidate: str) -> Tuple
             normalized_rel = file_rel.replace("\\", "/").rstrip("/")
             path_parts = tuple(part for part in normalized_rel.split("/") if part)
             is_runner_control = bool(re.match(
-                r"^(?:\.yy-flow/)?(?:user_data/(?:board\.json|logs/|locks/)|runner_artifacts/|workflow_policies/)",
+                r"^(?:(?:\.yy-flow/)?(?:user_data/(?:board\.json|logs/|locks/)|runner_artifacts/|workflow_policies/)|\.agents/agents/flow-runner-[^/]+\.md$)",
                 normalized_rel,
             ))
             is_safe_cache = (

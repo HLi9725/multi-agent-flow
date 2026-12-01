@@ -13,6 +13,7 @@ def is_control_path(path: str) -> bool:
         or path == "config/workflow.config.yaml"
         or path == "workflow_policies" or path.startswith("workflow_policies/")
         or path.startswith(".yy-flow/workflow_policies/")
+        or path.startswith(".agents/agents/flow-runner-")
     )
 
 

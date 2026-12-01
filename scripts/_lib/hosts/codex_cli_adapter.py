@@ -52,15 +52,26 @@ def _authoritative_permission_denial(events, error_msg, stderr_text) -> bool:
         if not isinstance(event, Mapping):
             continue
         kind = str(event.get("type") or event.get("event") or "").lower()
-        if kind not in {"error", "turn.failed"}:
-            continue
-        payload = event.get("error")
-        message = event.get("message")
-        if isinstance(payload, Mapping):
-            message = message or payload.get("message")
-            payload = None
-        if _is_host_permission_denial(message, None if payload is None else str(payload)):
-            return True
+        if kind in {"error", "turn.failed"}:
+            payload = event.get("error")
+            message = event.get("message")
+            if isinstance(payload, Mapping):
+                message = message or payload.get("message")
+                payload = None
+            if _is_host_permission_denial(message, None if payload is None else str(payload)):
+                return True
+        elif kind == "item.completed":
+            item = event.get("item")
+            if isinstance(item, Mapping):
+                item_type = str(item.get("type") or "").lower()
+                if item_type in {"command_execution", "tool_call", "error"}:
+                    if _is_host_permission_denial(
+                        item.get("aggregated_output"),
+                        item.get("output"),
+                        item.get("error"),
+                        item.get("message"),
+                    ):
+                        return True
     return False
 
 
@@ -70,6 +81,7 @@ def _is_host_permission_denial(*parts: Optional[str]) -> bool:
         "permission_denied", "permission denied", "permission was denied",
         "auto-denied", "auto denied", "requires approval", "approval required",
         "not permitted", "sandbox denied", "access is denied", "access denied",
+        "windows sandbox failed", "app runtime provisioning service is unavailable",
     ))
 
 
