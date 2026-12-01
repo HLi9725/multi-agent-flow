@@ -31,9 +31,13 @@ jobs:
       # ruff 只覆盖当前基线已经通过的目录。
       # scripts/_lib/core/orchestrator.py 有历史 F401，且 scripts/_lib/core、scripts、
       # scripts/_lib/onboarding、scripts/_lib/boards、scripts/_lib/audit、tests 还有其他既有告警。
-      # 这些目录不在本工作流里，避免用历史问题阻断三平台流水线。
+      # 这些目录不在下方完整规则检查里，避免用历史问题阻断三平台流水线。
       - name: Ruff
         run: python -m ruff check scripts/_lib/hosts scripts/_lib/mcp scripts/_lib/connectors tests/support tests/fixtures
+
+      # Core and onboarding initially enforce correctness rules while legacy lint is cleaned up.
+      - name: Ruff core and onboarding correctness
+        run: python -m ruff check --select E9,F821,F822,F823 scripts/_lib/core scripts/_lib/onboarding
 
       - name: Secret scan
         run: python scripts/check_secrets.py
