@@ -275,7 +275,7 @@ def test_codex_cli_adapter_thread_without_item_has_no_invocation_identity():
 
 def test_codex_cli_adapter_exit_zero_missing_canonical_identity_fails_closed(monkeypatch):
     # DEF-T0050-11: Process exits with rc=0 but missing canonical identity -> Fail-Closed!
-    adapter = CodexCliAdapter(is_real_host=True)
+    adapter = CodexCliAdapter(executable_path=sys.executable, is_real_host=True)
 
     class MockExitZeroNoIdentityProcess:
         pid = 12345
@@ -304,7 +304,7 @@ def test_codex_cli_adapter_exit_zero_missing_canonical_identity_fails_closed(mon
 
 
 def test_failed_turn_preserves_identity_without_becoming_success(monkeypatch):
-    adapter = CodexCliAdapter(is_real_host=True)
+    adapter = CodexCliAdapter(executable_path=sys.executable, is_real_host=True)
 
     class FailedTurn:
         pid = 12345
@@ -504,7 +504,7 @@ def test_codex_cli_adapter_surfaces_runtime_permission_denial(monkeypatch):
 
 def test_codex_cli_evidence_gate_real_judgment(tmp_path, monkeypatch):
     # DEF-T0050-4, DEF-T0050-8, DEF-T0050-9 & DEF-T0050-10: Test real EvidenceGate judgment with composite host identity
-    adapter = CodexCliAdapter(is_real_host=True)
+    adapter = CodexCliAdapter(executable_path=sys.executable, is_real_host=True)
     manifest = create_codex_cli_manifest()
     caps = adapter.detect_capabilities()
 
@@ -673,7 +673,7 @@ def test_codex_cli_adapter_cancel_lifecycle():
 
 
 def test_codex_cli_adapter_timeout_handling(monkeypatch):
-    adapter = CodexCliAdapter(is_real_host=True)
+    adapter = CodexCliAdapter(executable_path=sys.executable, is_real_host=True)
 
     class MockHangingProcess:
         pid = 99999

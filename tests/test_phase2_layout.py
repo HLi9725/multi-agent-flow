@@ -49,9 +49,12 @@ def _make_host_config(host_dir, board_file):
 class TestLegacyInstallUnchanged:
     """存量安装：skill 内含 user_data/board.json → 一切路径不变"""
 
-    def test_legacy_data_root_is_skill_root(self, tmp_path):
+    def test_legacy_data_root_is_skill_root(self, tmp_path, monkeypatch):
         """本仓库即 legacy 安装；无 env 时 data_root 必须等于 skill_root"""
-        assert os.path.isfile(os.path.join(paths.skill_root(), "user_data", "board.json"))
+        skill = tmp_path / "legacy-skill"
+        (skill / "user_data").mkdir(parents=True)
+        (skill / "user_data" / "board.json").write_text("[]", encoding="utf-8")
+        monkeypatch.setattr(paths, "skill_root", lambda: str(skill))
         got = paths.resolve_data_root(env={}, cwd=str(tmp_path))
         assert got == paths.skill_root()
 

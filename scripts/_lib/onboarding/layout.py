@@ -224,6 +224,8 @@ def new_project_files(layout: Layout) -> dict[str, bytes]:
         workflow = os.path.join(layout.data_root, "user_data", "workflow.config.yaml")
         if not os.path.isfile(workflow):
             source = os.path.join(layout.skill_root, "config", "workflow.config.yaml")
+            if not os.path.isfile(source):
+                source = os.path.join(layout.skill_root, "config", "workflow.config.template.yaml")
             try:
                 with open(source, "rb") as handle:
                     raw = handle.read()

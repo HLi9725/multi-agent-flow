@@ -45,7 +45,10 @@ class TestResolveDataRoot:
     def test_legacy_when_board_json_in_skill_root(self, monkeypatch, tmp_path):
         """skill 拷贝含 user_data/board.json → data_root = skill_root（存量安装零迁移）"""
         # 本仓库自身就是 legacy 安装（user_data/board.json 已存在）——直接验证
-        assert os.path.isfile(os.path.join(paths.skill_root(), "user_data", "board.json"))
+        skill = tmp_path / "legacy-skill"
+        (skill / "user_data").mkdir(parents=True)
+        (skill / "user_data" / "board.json").write_text("[]", encoding="utf-8")
+        monkeypatch.setattr(paths, "skill_root", lambda: str(skill))
         got = paths.resolve_data_root(env={}, cwd=str(tmp_path))
         assert got == paths.skill_root()
 

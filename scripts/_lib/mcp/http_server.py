@@ -76,6 +76,13 @@ def serve_http(host: str, port: int, context: Mapping[str, Any]) -> None:
 
 
 class _Server(ThreadingHTTPServer):
+    def server_bind(self):
+        # Numeric listeners need no reverse DNS lookup during startup.
+        from socketserver import TCPServer
+
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
     def __init__(self, address: tuple, context: Mapping[str, Any]) -> None:
         self.mcp_context = dict(context)
         self.sessions: Dict[str, Dict[str, Any]] = {}

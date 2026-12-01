@@ -1326,7 +1326,11 @@ class ReusableHTTPServer(HTTPServer):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         # 注意：绝不设置 SO_REUSEPORT —— 它允许多实例同时绑定同一端口，
         # 请求随机分发到不同项目实例，造成看板数据静默串写
-        super().server_bind()
+        # Numeric listeners need no reverse DNS lookup during startup.
+        from socketserver import TCPServer
+
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 def _port_listening(port: int, timeout: float = 0.2) -> bool:

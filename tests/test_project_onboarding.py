@@ -805,7 +805,10 @@ def test_def_t0048_5_skill_mounts_and_runtime_config(tmp_path: Path) -> None:
     if not workflow.is_file():
         problems.append("missing user_data/workflow.config.yaml")
     assert not problems, problems
-    assert workflow.read_bytes() == (REPO / "config" / "workflow.config.yaml").read_bytes()
+    source = REPO / "config" / "workflow.config.yaml"
+    if not source.is_file():
+        source = source.with_name("workflow.config.template.yaml")
+    assert workflow.read_bytes() == source.read_bytes()
     from scripts.paths import resolve_runtime_config
 
     resolved_cfg = resolve_runtime_config(env={"YY_FLOW_PROJECT_ROOT": str(project / ".yy-flow")}, cwd=str(project))

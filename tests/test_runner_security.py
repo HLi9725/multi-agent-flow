@@ -114,7 +114,7 @@ def test_installed_npm_resolves_to_an_absolute_executable(tmp_path):
 
     assert ok is True, error
     assert os.path.isabs(args[0])
-    assert os.path.basename(args[0]).lower() in {"npm", "npm.cmd", "npm.exe"}
+    assert os.path.samefile(args[0], shutil.which("npm"))
     assert args[1:] == ["test"]
     probe = subprocess.run(
         [args[0], "--version"],
@@ -722,7 +722,7 @@ def test_qa_test_command_security_and_path_boundary_validation(tmp_path, monkeyp
         worktree_dir,
     )
     assert ok is True
-    assert args[0] == sys.executable
+    assert args[0] == os.path.realpath(sys.executable)
 
     fake_python = tmp_path / "outside" / "python.exe"
     fake_python.parent.mkdir()

@@ -173,6 +173,7 @@ def test_registry_unsupported_level_never_selected():
 
     # Even if allowed_verification_levels contains UNSUPPORTED, it must be rejected!
     req = AdapterResolutionRequest(
+        target_os="windows",
         project_id="p1",
         allowed_verification_levels=(VerificationLevel.UNSUPPORTED, VerificationLevel.STATIC_ONLY)
     )
@@ -325,6 +326,7 @@ def test_registry_selection_strategies():
 
     # 1. Strategy: first_match -> picks adapter_a (first in sorted adapter_id)
     req_first = AdapterResolutionRequest(
+        target_os="windows",
         project_id="p_strat",
         required_capabilities=("worktree",),
         allowed_verification_levels=(VerificationLevel.STATIC_ONLY,),
@@ -336,6 +338,7 @@ def test_registry_selection_strategies():
 
     # 2. Strategy: priority -> picks adapter_b (priority 50 > 10)
     req_prio = AdapterResolutionRequest(
+        target_os="windows",
         project_id="p_strat",
         required_capabilities=("worktree",),
         allowed_verification_levels=(VerificationLevel.STATIC_ONLY,),
@@ -347,6 +350,7 @@ def test_registry_selection_strategies():
 
     # 3. Strategy: deterministic has no implicit ranking policy -> fail closed as ambiguous
     req_det = AdapterResolutionRequest(
+        target_os="windows",
         project_id="p_strat",
         required_capabilities=("worktree",),
         allowed_verification_levels=(VerificationLevel.STATIC_ONLY,),
@@ -455,6 +459,7 @@ def test_registry_auth_and_billing_boundaries():
 
     # 1. Matching auth boundary succeeds
     req_ok = AdapterResolutionRequest(
+        target_os="windows",
         project_id="p_bound",
         allowed_verification_levels=(VerificationLevel.STATIC_ONLY,),
         allowed_auth_boundaries=(AuthBoundaryType.USER_LOCAL,),
@@ -466,6 +471,7 @@ def test_registry_auth_and_billing_boundaries():
 
     # 2. Mismatched auth boundary rejected
     req_bad_auth = AdapterResolutionRequest(
+        target_os="windows",
         project_id="p_bound",
         allowed_verification_levels=(VerificationLevel.STATIC_ONLY,),
         allowed_auth_boundaries=(AuthBoundaryType.HOST_MANAGED,),
@@ -478,6 +484,7 @@ def test_registry_auth_and_billing_boundaries():
 
     # 3. Mismatched billing boundary rejected
     req_bad_bill = AdapterResolutionRequest(
+        target_os="windows",
         project_id="p_bound",
         allowed_verification_levels=(VerificationLevel.STATIC_ONLY,),
         allowed_billing_boundaries=(BillingBoundaryType.API_KEY,),
@@ -490,6 +497,7 @@ def test_registry_auth_and_billing_boundaries():
 
     # 4. Same boundary type but a different account/subscription must be rejected
     req_bad_context = AdapterResolutionRequest(
+        target_os="windows",
         project_id="p_bound",
         allowed_verification_levels=(VerificationLevel.STATIC_ONLY,),
         allowed_auth_boundaries=(AuthBoundaryType.USER_LOCAL,),
@@ -503,6 +511,7 @@ def test_registry_auth_and_billing_boundaries():
 
     # 5. Omitting context IDs also fails closed for a context-bound adapter
     req_missing_context = AdapterResolutionRequest(
+        target_os="windows",
         project_id="p_bound",
         allowed_verification_levels=(VerificationLevel.STATIC_ONLY,),
         allowed_auth_boundaries=(AuthBoundaryType.USER_LOCAL,),

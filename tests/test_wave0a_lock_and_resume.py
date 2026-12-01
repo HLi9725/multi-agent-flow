@@ -123,6 +123,7 @@ def _checkpoint(task_id="T1001"):
     )
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows msvcrt file locking")
 def test_windows_replace_retries_permission_error(monkeypatch, tmp_path):
     store = RunnerCheckpointStore(data_root=str(tmp_path), project_root=str(tmp_path), project_id="proj")
     calls = {"n": 0}

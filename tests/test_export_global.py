@@ -48,7 +48,7 @@ class TestGlobalExport:
         fake_home = tmp_path / "home"
         (fake_home / ".gemini/config").mkdir(parents=True)
         r = _run([os.path.join(SCRIPTS, "verify_and_export_agents.py"), "--global"],
-                 env_extra={"USERPROFILE": str(fake_home)})
+                 env_extra={"USERPROFILE": str(fake_home), "HOME": str(fake_home)})
         assert r.returncode == 0, r.stdout[-500:] + r.stderr[-300:]
 
         link = fake_home / ".gemini/config" / "skills" / "yy-flow"
@@ -72,7 +72,7 @@ class TestGlobalExport:
         fake_home = tmp_path / "home2"
         (fake_home / ".gemini/config").mkdir(parents=True)
         r = _run([os.path.join(SCRIPTS, "verify_and_export_agents.py"), "--global"],
-                 env_extra={"USERPROFILE": str(fake_home), "YY_FLOW_PROJECT_ROOT": str(REPO_ROOT)})
+                 env_extra={"USERPROFILE": str(fake_home), "HOME": str(fake_home), "YY_FLOW_PROJECT_ROOT": str(REPO_ROOT)})
         assert r.returncode == 0, r.stdout[-400:]
         dev = (fake_home / ".gemini/config" / "agents" / "flow-dev.md").read_text(encoding="utf-8")
         assert "Rust" not in dev
@@ -93,7 +93,7 @@ class TestGlobalExport:
         empty_home = tmp_path / "emptyhome"
         empty_home.mkdir()
         r = _run([os.path.join(SCRIPTS, "verify_and_export_agents.py"), "--global"],
-                 env_extra={"USERPROFILE": str(empty_home)})
+                 env_extra={"USERPROFILE": str(empty_home), "HOME": str(empty_home)})
         assert r.returncode == 1
         assert "FAILED" in r.stdout
 

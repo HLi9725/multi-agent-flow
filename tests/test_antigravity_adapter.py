@@ -185,7 +185,7 @@ def test_antigravity_adapter_role_based_routing_and_sandbox():
 
 
 def test_runner_managed_prompt_injects_exact_workspace_boundary(monkeypatch):
-    adapter = AntigravityAdapter(is_real_host=True, verification_level=VerificationLevel.CLI_VERIFIED)
+    adapter = AntigravityAdapter(executable_path=sys.executable, is_real_host=True, verification_level=VerificationLevel.CLI_VERIFIED)
     workspace = os.path.abspath(".")
     adapter.record_permission_approval(
         project_id="managed-boundary",
@@ -431,7 +431,7 @@ def test_antigravity_adapter_distinct_session_invocations_no_collision():
 
 
 def test_antigravity_adapter_exit_zero_missing_canonical_identity_fails_closed(monkeypatch):
-    adapter = AntigravityAdapter(is_real_host=True, verification_level=VerificationLevel.CLI_VERIFIED)
+    adapter = AntigravityAdapter(executable_path=sys.executable, is_real_host=True, verification_level=VerificationLevel.CLI_VERIFIED)
     adapter.record_permission_approval(
         project_id="default_project",
         auth_context="user_local_ctx",
@@ -499,7 +499,7 @@ def test_antigravity_adapter_duplicate_session_and_concurrency():
 
 
 def test_antigravity_adapter_spawn_failure_rollback(monkeypatch):
-    adapter = AntigravityAdapter(is_real_host=True, verification_level=VerificationLevel.CLI_VERIFIED)
+    adapter = AntigravityAdapter(executable_path=sys.executable, is_real_host=True, verification_level=VerificationLevel.CLI_VERIFIED)
     adapter.record_permission_approval(
         project_id="default_project",
         auth_context="user_local_ctx",
@@ -589,7 +589,7 @@ def test_antigravity_adapter_handle_forgery_rejection():
 
 
 def test_antigravity_adapter_timeout_and_cancel_lifecycle(monkeypatch):
-    adapter = AntigravityAdapter(is_real_host=True, verification_level=VerificationLevel.CLI_VERIFIED)
+    adapter = AntigravityAdapter(executable_path=sys.executable, is_real_host=True, verification_level=VerificationLevel.CLI_VERIFIED)
     adapter.record_permission_approval(
         project_id="default_project",
         auth_context="user_local_ctx",
@@ -710,7 +710,7 @@ def test_antigravity_adapter_confirmation_unfaked():
 
 
 def test_antigravity_adapter_thread_only_no_step_fails_closed(monkeypatch):
-    adapter = AntigravityAdapter(is_real_host=True, verification_level=VerificationLevel.CLI_VERIFIED)
+    adapter = AntigravityAdapter(executable_path=sys.executable, is_real_host=True, verification_level=VerificationLevel.CLI_VERIFIED)
     adapter.record_permission_approval(
         project_id="default_project",
         auth_context="user_local_ctx",
@@ -746,7 +746,7 @@ def test_antigravity_adapter_thread_only_no_step_fails_closed(monkeypatch):
 
 
 def test_antigravity_evidence_gate_real_judgment(tmp_path, monkeypatch):
-    adapter = AntigravityAdapter(is_real_host=True, verification_level=VerificationLevel.CLI_VERIFIED)
+    adapter = AntigravityAdapter(executable_path=sys.executable, is_real_host=True, verification_level=VerificationLevel.CLI_VERIFIED)
     adapter.record_permission_approval(
         project_id="phase2_proj",
         auth_context="user_local_ctx",
@@ -1310,7 +1310,7 @@ def test_antigravity_adapter_out_of_band_approval_is_exact_and_bounded():
 
 
 def test_antigravity_adapter_popen_sets_cwd_for_project_isolation(monkeypatch):
-    adapter = AntigravityAdapter(is_real_host=True, verification_level=VerificationLevel.CLI_VERIFIED)
+    adapter = AntigravityAdapter(executable_path=sys.executable, is_real_host=True, verification_level=VerificationLevel.CLI_VERIFIED)
     target_ws = os.path.abspath(".")
     adapter.record_permission_approval(
         project_id="default_project",

@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import io
 import json
 import os
@@ -135,6 +137,7 @@ def test_lock_blocks_update(tmp_path: Path) -> None:
             os.environ.pop(key, None)
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell 5.1 installer")
 def test_powershell_parses_and_propagates_failure(tmp_path: Path) -> None:
     parse = (
         "$tokens=$null; $errors=$null; "

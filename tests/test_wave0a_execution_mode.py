@@ -23,7 +23,7 @@ def _board(tmp_path: Path) -> dict:
     tmp_path.mkdir(parents=True, exist_ok=True)
     board = tmp_path / "board.json"
     cfg = tmp_path / "workflow.config.yaml"
-    with open(ROOT / "config" / "workflow.config.yaml", encoding="utf-8") as handle:
+    with open(ROOT / "config" / "workflow.config.template.yaml", encoding="utf-8") as handle:
         data = yaml.safe_load(handle)
     data["board"]["board_file"] = str(board)
     cfg.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")

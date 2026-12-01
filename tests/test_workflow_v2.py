@@ -24,7 +24,7 @@ def env(tmp_path):
     """每用例独立临时看板 + 配置。"""
     board = tmp_path / "board.json"
     cfg = tmp_path / "workflow.config.yaml"
-    with open(os.path.join(REPO_ROOT, "config", "workflow.config.yaml"), encoding="utf-8") as f:
+    with open(os.path.join(REPO_ROOT, "config", "workflow.config.template.yaml"), encoding="utf-8") as f:
         base = yaml.safe_load(f)
     base["board"]["board_file"] = str(board)
     cfg.write_text(yaml.safe_dump(base, allow_unicode=True, sort_keys=False), encoding="utf-8")
