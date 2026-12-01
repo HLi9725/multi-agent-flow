@@ -114,6 +114,14 @@ def get_board_adapter(config_file: str = None) -> Any:
         raise ValueError(f"不支持的看板提供商: {provider}")
 
 if __name__ == "__main__":
+    if __package__:
+        from ..cli_stdio import ensure_utf8_stdio
+    else:
+        import sys
+        from pathlib import Path
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from _lib.cli_stdio import ensure_utf8_stdio
+    ensure_utf8_stdio()
     try:
         adapter = get_board_adapter()
         print(f"[BoardAdapterFactory SUCCESS] 已成功加载适配器: {adapter.__class__.__name__}")

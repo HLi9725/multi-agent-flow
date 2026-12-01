@@ -984,7 +984,7 @@ def child_main(mode, repo_s, task_id):
         }
     else:
         raise SystemExit(f"unknown mode {mode}")
-    print("CHILD_RESULT " + json.dumps(payload, ensure_ascii=False))
+    print("CHILD_RESULT " + json.dumps(payload, ensure_ascii=True))
 
 
 def _run_child(mode, repo, task_id):

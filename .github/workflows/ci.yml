@@ -48,7 +48,13 @@ jobs:
         env:
           GITHUB_TOKEN: ""
           GH_TOKEN: ""
-        run: python -m pytest
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python -m pytest --basetemp "D:/yy-test-$GITHUB_RUN_ID"
+          else
+            python -m pytest
+          fi
 
       # 预览、接入、协议自检。自检没有独立子命令，--apply 在未传 --skip-self-check 时执行。
       # Windows 链接失败会改走 absolute_entry，和 Linux/macOS 的 symlink 不是同一路径形态，因此不在 Windows 上重复。

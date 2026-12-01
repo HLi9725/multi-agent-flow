@@ -135,4 +135,9 @@ def scan_and_migrate_legacy_docs(target_project_dir: str = None):
 
 
 if __name__ == "__main__":
+    if __package__:
+        from ._lib.cli_stdio import ensure_utf8_stdio
+    else:
+        from _lib.cli_stdio import ensure_utf8_stdio
+    ensure_utf8_stdio()
     scan_and_migrate_legacy_docs()

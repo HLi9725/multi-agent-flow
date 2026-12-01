@@ -172,6 +172,11 @@ def run_live_e2e(
 
 
 if __name__ == "__main__":
+    if __package__:
+        from ._lib.cli_stdio import ensure_utf8_stdio
+    else:
+        from _lib.cli_stdio import ensure_utf8_stdio
+    ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Run the real 2F-PROD dual-host E2E workflow.")
     parser.add_argument("authority_root")
     parser.add_argument("task_id", help="Legally-created task ID")

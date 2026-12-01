@@ -191,5 +191,10 @@ def export_enums_json(target_path: Optional[str] = None) -> str:
 
 
 if __name__ == "__main__":
+    if __package__:
+        from ._lib.cli_stdio import ensure_utf8_stdio
+    else:
+        from _lib.cli_stdio import ensure_utf8_stdio
+    ensure_utf8_stdio()
     out = export_enums_json()
     print(f"[SUCCESS] 成功导出枚举元数据: {out}")

@@ -934,6 +934,11 @@ def run_phase2_live_e2e_pipeline(
 
 
 if __name__ == "__main__":
+    if __package__:
+        from ._lib.cli_stdio import ensure_utf8_stdio
+    else:
+        from _lib.cli_stdio import ensure_utf8_stdio
+    ensure_utf8_stdio()
     worktree = os.path.realpath(os.path.abspath(os.getcwd()))
     def _interactive_permission(adapter: AntigravityAdapter, request: AgentRequest) -> None:
         if "-y" in sys.argv or "--auto-approve" in sys.argv:

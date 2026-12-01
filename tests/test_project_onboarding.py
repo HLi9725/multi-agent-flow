@@ -541,8 +541,6 @@ def test_skip_self_check_is_not_live_verification(tmp_path: Path) -> None:
 
 
 def test_def_t0048_2_unwritable_directory_is_permission_failure(tmp_path: Path) -> None:
-    if sys.platform != "win32":
-        pytest.fail("权限拒绝必须在 Windows 上观察到真实写入失败，不能跳过")
     project = tmp_path / "denied"
     project.mkdir()
     cursor_dir = project / ".cursor"
@@ -550,6 +548,19 @@ def test_def_t0048_2_unwritable_directory_is_permission_failure(tmp_path: Path) 
     config = cursor_dir / "mcp.json"
     sentinel = '{"mcpServers": {"other": {"command": "keep"}}}\n'
     config.write_bytes(sentinel.encode("utf-8"))
+    if sys.platform != "win32":
+        if os.geteuid() == 0:
+            pytest.skip("Root bypasses POSIX directory write permissions")
+        os.chmod(cursor_dir, 0o555)
+        try:
+            proc = _run(["--project-root", str(project), "--skill-root", str(REPO),
+                         "--clients", "cursor", "--json", "--apply"], timeout=90)
+        finally:
+            os.chmod(cursor_dir, 0o755)
+        assert proc.returncode != 0
+        assert _payload(proc)["code"] == "WRITE_FAILED"
+        assert config.read_bytes() == sentinel.encode("utf-8")
+        return
     os.chmod(config, stat.S_IREAD)
     handle = _deny_write_share(config)
     if handle is None:

@@ -31,4 +31,9 @@ from scripts._lib.onboarding.engine import main
 
 
 if __name__ == "__main__":
+    if __package__:
+        from ._lib.cli_stdio import ensure_utf8_stdio
+    else:
+        from _lib.cli_stdio import ensure_utf8_stdio
+    ensure_utf8_stdio()
     raise SystemExit(main())

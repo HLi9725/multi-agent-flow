@@ -86,6 +86,14 @@ def record_audit_event(
 
 
 if __name__ == "__main__":
+    if __package__:
+        from ..cli_stdio import ensure_utf8_stdio
+    else:
+        import sys
+        from pathlib import Path
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from _lib.cli_stdio import ensure_utf8_stdio
+    ensure_utf8_stdio()
     record_audit_event("T0000", "TEST", "待开始", "进行中", "TESTER", True, "审计日志测试事件")
     print(f"[SUCCESS]  [AuditLogger] 测试审计日志已写入: {get_audit_log_file()}")
 

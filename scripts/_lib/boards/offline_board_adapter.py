@@ -500,6 +500,14 @@ def init_board_file(board_file: str) -> str:
 
 
 if __name__ == "__main__":
+    if __package__:
+        from ..cli_stdio import ensure_utf8_stdio
+    else:
+        import sys
+        from pathlib import Path
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from _lib.cli_stdio import ensure_utf8_stdio
+    ensure_utf8_stdio()
     import argparse
 
     parser = argparse.ArgumentParser(description="离线看板适配器独立工具")

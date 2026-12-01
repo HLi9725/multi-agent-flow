@@ -200,6 +200,11 @@ def resolve_runtime_config(explicit=None, env=None, cwd=None) -> str:
 
 
 if __name__ == "__main__":
+    if __package__:
+        from ._lib.cli_stdio import ensure_utf8_stdio
+    else:
+        from _lib.cli_stdio import ensure_utf8_stdio
+    ensure_utf8_stdio()
     # CLI 输出 data_root，供 init_skill.sh 等外壳脚本解析数据根
     import argparse
     ap = argparse.ArgumentParser(description="数据根解析（与各脚本内部同链）")

@@ -138,7 +138,7 @@ class WorktreeManager:
     def _run_git(self, cwd: str, args: List[str]) -> str:
         cmd = ["git"] + args
         try:
-            result = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, shell=False, check=True)
+            result = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", shell=False, check=True)
             return result.stdout.strip()
         except subprocess.CalledProcessError as e:
             raise WorktreeGitError(f"Git command failed: {' '.join(cmd)}\nStderr: {e.stderr.strip()}")

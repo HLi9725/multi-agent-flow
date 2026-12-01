@@ -259,4 +259,6 @@ def _emit(payload: dict, as_json: bool, stream) -> None:
 
 
 if __name__ == "__main__":
+    from scripts._lib.cli_stdio import ensure_utf8_stdio
+    ensure_utf8_stdio()
     raise SystemExit(main())

@@ -164,4 +164,9 @@ def main(args: list = None):
     return 0 if success else 1
 
 if __name__ == "__main__":
+    if __package__:
+        from ._lib.cli_stdio import ensure_utf8_stdio
+    else:
+        from _lib.cli_stdio import ensure_utf8_stdio
+    ensure_utf8_stdio()
     sys.exit(main())
