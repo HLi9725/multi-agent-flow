@@ -3040,19 +3040,32 @@ class ProductionRunner:
                     if (
                         exit_code == 4
                         and execution_summary.get("executed") in (None, 0)
-                        and (
-                            "ModuleNotFoundError:" in output_material
-                            or "ImportError while loading conftest" in output_material
-                        )
+                        and "ModuleNotFoundError:" in output_material
                     ):
-                        infrastructure_failures.append({
-                            "command": command,
-                            "error_type": "EnvironmentDependencyMissing",
-                            "message": (
-                                f"QA command exited 4 before running tests due to missing Python environment "
-                                f"dependency (check project .venv / YY_FLOW_QA_PYTHON): {execution_summary['text']}"
-                            ),
-                        })
+                        mod_match = re.search(
+                            r"ModuleNotFoundError:\s*No module named ['\"]([^'\"]+)['\"]",
+                            output_material,
+                        )
+                        missing_top_pkg = mod_match.group(1).split(".", 1)[0] if mod_match else ""
+                        # Treat as environment dependency failure only when the missing
+                        # top-level package is external (not a local package inside the worktree).
+                        local_candidates = (
+                            os.path.join(worktree_dir, missing_top_pkg),
+                            os.path.join(worktree_dir, f"{missing_top_pkg}.py"),
+                            os.path.join(worktree_dir, "src", missing_top_pkg),
+                            os.path.join(worktree_dir, "backend", missing_top_pkg),
+                        ) if missing_top_pkg else ()
+                        is_local_pkg = any(os.path.exists(p) for p in local_candidates)
+                        if missing_top_pkg and not is_local_pkg:
+                            infrastructure_failures.append({
+                                "command": command,
+                                "error_type": "EnvironmentDependencyMissing",
+                                "message": (
+                                    f"QA command exited 4 before running tests due to missing third-party Python "
+                                    f"dependency '{missing_top_pkg}' (check project .venv / YY_FLOW_QA_PYTHON): "
+                                    f"{execution_summary['text']}"
+                                ),
+                            })
                     command_results.append({
                         "command": command,
                         "exit_code": exit_code,

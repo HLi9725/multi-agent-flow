@@ -231,9 +231,10 @@ def test_runner_qa_env_uses_command_args_reviewer_convergence_and_env_dependency
     # 2. Re-review prompt injects prior defects convergence context
     assert "RE-REVIEW CONTEXT" in runner_src
     assert "Prior defects to verify fixed" in runner_src
-    # 3. pytest exit 4 + ModuleNotFoundError classified as infrastructure failure (not blamed on Builder)
+    # 3. pytest exit 4 + external ModuleNotFoundError classified as infrastructure failure (not local repo imports)
     assert '"EnvironmentDependencyMissing"' in runner_src
     assert "ModuleNotFoundError:" in runner_src
+    assert "is_local_pkg" in runner_src
 
     # 4. parallel_prerun passes project_root and injects worktree PYTHONPATH
     prerun_src = inspect.getsource(parallel_prerun)
