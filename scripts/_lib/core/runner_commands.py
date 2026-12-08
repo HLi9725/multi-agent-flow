@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -337,6 +338,32 @@ def _is_venv_python(exe_path: str) -> bool:
     return os.path.isfile(os.path.join(venv_root, "pyvenv.cfg"))
 
 
+def _resolve_main_repo_root(worktree_dir: str) -> Optional[str]:
+    """Derive the trusted main repository root from an isolated git worktree."""
+    if not worktree_dir or not os.path.isdir(worktree_dir):
+        return None
+    try:
+        raw = subprocess.check_output(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=worktree_dir,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        ).strip()
+    except Exception:
+        return None
+    if not raw:
+        return None
+    common_dir = os.path.realpath(raw if os.path.isabs(raw) else os.path.join(worktree_dir, raw))
+    if os.path.basename(common_dir).lower() == ".git":
+        main_root = os.path.dirname(common_dir)
+        if os.path.isdir(main_root) and not _is_inside_dir(main_root, worktree_dir):
+            return main_root
+    return None
+
+
 def _resolve_qa_python_executable(
     worktree_dir: str,
     runner_args: Sequence[str],
@@ -356,7 +383,18 @@ def _resolve_qa_python_executable(
     if sys.executable and _is_venv_python(sys.executable) and not _is_inside_dir(sys.executable, worktree_dir):
         return os.path.abspath(sys.executable)
 
-    if project_root and os.path.isdir(project_root):
+    search_roots: List[str] = []
+    for candidate_root in (project_root, _resolve_main_repo_root(worktree_dir)):
+        if (
+            candidate_root
+            and os.path.isdir(candidate_root)
+            and not _is_inside_dir(candidate_root, worktree_dir)
+        ):
+            norm_root = os.path.normcase(os.path.realpath(candidate_root))
+            if norm_root not in [os.path.normcase(os.path.realpath(r)) for r in search_roots]:
+                search_roots.append(candidate_root)
+
+    if search_roots:
         venv_roots: List[str] = []
         seen_roots = set()
 
@@ -368,18 +406,19 @@ def _resolve_qa_python_executable(
                     seen_roots.add(norm)
                     venv_roots.append(cand)
 
-        for arg in runner_args:
-            if not arg or arg.startswith("-"):
-                continue
-            normalized = arg.replace("\\", "/").strip("/")
-            if "/" in normalized:
-                top_dir = normalized.split("/", 1)[0]
-                if top_dir and top_dir not in (".", ".."):
-                    sub_root = os.path.join(project_root, top_dir)
-                    if os.path.isdir(sub_root):
-                        _add_venv_root(sub_root)
+        for root in search_roots:
+            for arg in runner_args:
+                if not arg or arg.startswith("-"):
+                    continue
+                normalized = arg.replace("\\", "/").strip("/")
+                if "/" in normalized:
+                    top_dir = normalized.split("/", 1)[0]
+                    if top_dir and top_dir not in (".", ".."):
+                        sub_root = os.path.join(root, top_dir)
+                        if os.path.isdir(sub_root):
+                            _add_venv_root(sub_root)
 
-        _add_venv_root(project_root)
+            _add_venv_root(root)
 
         rel_bins = (
             (os.path.join("Scripts", "python.exe"),)

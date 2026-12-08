@@ -176,3 +176,46 @@ def test_qa_subprocess_env_prepends_worktree_subdir_to_pythonpath(tmp_path):
     assert os.path.normcase(str(wt.resolve())) in [os.path.normcase(e) for e in entries]
 
 
+def test_qa_command_discovers_main_repo_venv_even_when_project_root_equals_worktree(tmp_path, monkeypatch):
+    from scripts._lib.core import runner_commands
+
+    main_repo = tmp_path / "humain-agent"
+    main_repo.mkdir()
+    subprocess.run(["git", "init"], cwd=str(main_repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(main_repo), check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(main_repo), check=True)
+    (main_repo / "backend" / "app" / "tests").mkdir(parents=True)
+    (main_repo / "backend" / "app" / "tests" / "test_ok.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(main_repo), check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(main_repo), check=True, capture_output=True)
+
+    wt_dir = main_repo / ".yy-flow" / "worktrees" / "wt_resume"
+    subprocess.run(["git", "worktree", "add", "-b", "wt-resume-branch", str(wt_dir)], cwd=str(main_repo), check=True, capture_output=True)
+
+    is_win = runner_commands.sys.platform.startswith("win")
+    bin_dir = "Scripts" if is_win else "bin"
+    py_name = "python.exe" if is_win else "python"
+    backend_venv = main_repo / "backend" / ".venv"
+    (backend_venv / bin_dir).mkdir(parents=True)
+    (backend_venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    backend_py = backend_venv / bin_dir / py_name
+    backend_py.write_text("trusted-main-backend", encoding="utf-8")
+
+    monkeypatch.delenv("YY_FLOW_QA_PYTHON", raising=False)
+    monkeypatch.setattr(
+        runner_commands,
+        "_is_venv_python",
+        lambda p: os.path.isfile(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(p))), "pyvenv.cfg"))
+        and os.path.abspath(p) != os.path.abspath(runner_commands.sys.executable),
+    )
+
+    # Even if resume passes project_root == wt_dir, git-common-dir resolves main_repo/backend/.venv
+    ok, err, argv = runner_commands._validate_qa_test_command(
+        "python -m pytest -q backend/app/tests",
+        str(wt_dir),
+        project_root=str(wt_dir),
+    )
+    assert ok, err
+    assert os.path.normcase(argv[0]) == os.path.normcase(str(backend_py))
+
+
