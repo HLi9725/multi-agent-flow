@@ -301,6 +301,21 @@ def _build_qa_subprocess_env(
                 seen.add(norm)
                 python_roots.append(abs_p)
 
+        def _add_package_roots(base_dir: str) -> None:
+            _add_root(base_dir)
+            _add_root(os.path.join(base_dir, "src"))
+            packages_dir = os.path.join(base_dir, "packages")
+            if os.path.isdir(packages_dir):
+                try:
+                    entries = sorted(os.listdir(packages_dir))
+                except OSError:
+                    entries = []
+                for entry in entries:
+                    pkg_dir = os.path.join(packages_dir, entry)
+                    if os.path.isdir(pkg_dir):
+                        _add_root(pkg_dir)
+                        _add_root(os.path.join(pkg_dir, "src"))
+
         for arg in command_args[1:]:
             if not isinstance(arg, str) or not arg or arg.startswith("-"):
                 continue
@@ -308,11 +323,9 @@ def _build_qa_subprocess_env(
             if "/" in normalized:
                 top_dir = normalized.split("/", 1)[0]
                 if top_dir and top_dir not in (".", ".."):
-                    _add_root(os.path.join(worktree_dir, top_dir))
-                    _add_root(os.path.join(worktree_dir, top_dir, "src"))
+                    _add_package_roots(os.path.join(worktree_dir, top_dir))
 
-        _add_root(os.path.join(worktree_dir, "src"))
-        _add_root(worktree_dir)
+        _add_package_roots(worktree_dir)
 
         if python_roots:
             existing = clean_env.get("PYTHONPATH", "").strip()

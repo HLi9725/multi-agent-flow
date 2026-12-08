@@ -168,12 +168,14 @@ def test_qa_subprocess_env_prepends_worktree_subdir_to_pythonpath(tmp_path):
 
     wt = tmp_path / "wt_t0001"
     (wt / "backend" / "app" / "tests").mkdir(parents=True)
+    (wt / "backend" / "packages" / "harness" / "deerflow").mkdir(parents=True)
     env = runner_commands._build_qa_subprocess_env(
         str(wt), ["python", "-m", "pytest", "-q", "backend/app/tests"]
     )
-    entries = env["PYTHONPATH"].split(os.pathsep)
-    assert os.path.normcase(entries[0]) == os.path.normcase(str((wt / "backend").resolve()))
-    assert os.path.normcase(str(wt.resolve())) in [os.path.normcase(e) for e in entries]
+    entries = [os.path.normcase(e) for e in env["PYTHONPATH"].split(os.pathsep)]
+    assert entries[0] == os.path.normcase(str((wt / "backend").resolve()))
+    assert os.path.normcase(str((wt / "backend" / "packages" / "harness").resolve())) in entries
+    assert os.path.normcase(str(wt.resolve())) in entries
 
 
 def test_qa_command_discovers_main_repo_venv_even_when_project_root_equals_worktree(tmp_path, monkeypatch):
