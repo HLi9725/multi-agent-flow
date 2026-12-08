@@ -1326,6 +1326,8 @@ class ProductionRunner:
                 )
             current_board_status = "进行中"
 
+        consumed_builder_resume = False
+        used_builder_sessions = set()
         while True:
             if total_attempts >= spec.max_total_attempts:
                 pause_message = f"Task exhausted max total attempts ({spec.max_total_attempts}); used {total_attempts}. Explicitly increase --max-total-attempts to continue. Paused at NEEDS_USER_INPUT."
@@ -1388,8 +1390,10 @@ class ProductionRunner:
             if not skip_builder:
                 active_stage = "BUILDER"
                 is_builder_resume = bool(
-                    existing_checkpoint
+                    not consumed_builder_resume
+                    and existing_checkpoint
                     and existing_checkpoint.builder_session_id
+                    and str(existing_checkpoint.builder_session_id) not in used_builder_sessions
                     and (
                         existing_checkpoint.state in (RunnerState.BUILDING.value, RunnerState.NEEDS_USER_INPUT.value)
                         or spec.recover_partial_builder_changes
@@ -1397,8 +1401,10 @@ class ProductionRunner:
                 )
                 if is_builder_resume:
                     sess_builder = str(existing_checkpoint.builder_session_id)
+                    consumed_builder_resume = True
                 else:
-                    sess_builder = f"sess_builder_runner_{task_id.lower()}_{int(time.time()*1000)}"
+                    sess_builder = f"sess_builder_runner_{task_id.lower()}_{int(time.time()*1000)}_{uuid.uuid4().hex[:6]}"
+                used_builder_sessions.add(sess_builder)
                 builder_attempt = candidate_generation + 1
 
                 checkpoint = replace(
@@ -1433,7 +1439,9 @@ class ProductionRunner:
                         ).replace("\0", "").strip():
                             raise ProductionRunnerError("Legacy diagnostics require a clean, unchanged candidate")
                         for command in spec.test_commands or (spec.test_command or "python -m pytest -q",):
-                            valid, error, argv = _validate_qa_test_command(command, worktree_dir)
+                            valid, error, argv = _validate_qa_test_command(
+                                command, worktree_dir, project_root=spec.project_root
+                            )
                             if not valid:
                                 raise ProductionRunnerError(f"Cannot recover QA diagnostics: {error}")
                             self._emit_progress(task_id=task_id, state=RunnerState.BUILDING.value,
@@ -2627,6 +2635,12 @@ class ProductionRunner:
                         self.checkpoint_store.save_checkpoint(checkpoint)
                 else:
                     review_exhausted = review_cycle >= spec.max_review_cycles
+                    defects_history.append({
+                        "cycle": review_cycle,
+                        "role": "REVIEWER",
+                        "defects": list(review_output.defects),
+                        "summary": review_output.summary,
+                    })
                     # Real review defects go through the legal rejection loop.
                     if current_board_status == "审查中":
                         ok_return, err_return = self._do_state_transition(
@@ -2636,7 +2650,11 @@ class ProductionRunner:
                         if not ok_return:
                             return RunnerResult(
                                 success=False, state=RunnerState.FAILED.value, task_id=task_id,
+                                candidate_commit=candidate_commit,
+                                candidate_generation=candidate_generation,
+                                evidence_ids=tuple(evidence_ids),
                                 message=f"Failed to return rejected review to 已退回: {err_return}",
+                                diagnostics={"defects": defects_history},
                             )
                         current_board_status = "已退回"
                         if not review_exhausted:
@@ -2645,18 +2663,33 @@ class ProductionRunner:
                                 "Builder 重新认领任务进行缺陷修复", spec.task_type
                             )
                             if not ok_reclaim:
+                                reclaim_msg = f"Failed to reclaim rejected review for Builder: {err_reclaim}"
+                                checkpoint = replace(
+                                    checkpoint,
+                                    state=RunnerState.FAILED.value,
+                                    current_role="BUILDER",
+                                    candidate_commit=candidate_commit,
+                                    candidate_generation=candidate_generation,
+                                    review_cycle=review_cycle,
+                                    qa_cycle=qa_cycle,
+                                    total_attempts=total_attempts,
+                                    reviewer_session_id=sess_reviewer,
+                                    reviewer_invocation_id=inv_reviewer,
+                                    evidence_ids=tuple(evidence_ids),
+                                    defects_history=tuple(defects_history),
+                                    last_error=reclaim_msg,
+                                    updated_at=time.time(),
+                                )
+                                self.checkpoint_store.save_checkpoint(checkpoint)
                                 return RunnerResult(
                                     success=False, state=RunnerState.FAILED.value, task_id=task_id,
-                                    message=f"Failed to reclaim rejected review for Builder: {err_reclaim}",
+                                    candidate_commit=candidate_commit,
+                                    candidate_generation=candidate_generation,
+                                    evidence_ids=tuple(evidence_ids),
+                                    message=reclaim_msg,
+                                    diagnostics={"defects": defects_history},
                                 )
                             current_board_status = "进行中"
-
-                    defects_history.append({
-                        "cycle": review_cycle,
-                        "role": "REVIEWER",
-                        "defects": list(review_output.defects),
-                        "summary": review_output.summary,
-                    })
                     if review_exhausted:
                         pause_message = (
                             f"Reviewer rejected candidate and exceeded max review cycles "
@@ -2827,7 +2860,9 @@ class ProductionRunner:
                         f"{spec.baseline_commit}..{candidate_commit}", "--",
                     ]
                 else:
-                    valid_cmd, cmd_err, cmd_args = _validate_qa_test_command(test_cmd, worktree_dir)
+                    valid_cmd, cmd_err, cmd_args = _validate_qa_test_command(
+                        test_cmd, worktree_dir, project_root=spec.project_root
+                    )
                 if not valid_cmd:
                     if cmd_err and cmd_err.startswith("[INFRA_TOOL_MISSING]"):
                         paused_checkpoint = replace(
@@ -3121,8 +3156,16 @@ class ProductionRunner:
                 "Perform a semantic QA assessment from the immutable candidate context and the Runner-produced "
                 "test evidence. Distinguish static inspection of a test from observed execution: never claim a "
                 "named test passed unless Runner output proves it ran successfully. Missing evidence is not PASS. "
-                "test evidence below. All evidence required for this managed QA decision is inline. Do not use any "
-                "tools. Do not invoke commands, browsers, write tools, subagents, or permission prompts. A truncated "
+                + (
+                    "The full candidate diff was written to the external artifact listed in LARGE DIFF NOTICE above; "
+                    "you may use ONLY read-only file/search tools to inspect that artifact and listed candidate files "
+                    "when needed, and do not reject solely because the diff is externalized rather than inline. "
+                    "Do not invoke commands, browsers, write tools, subagents, or permission prompts. "
+                    if qa_diff_bundle.startswith("LARGE DIFF NOTICE:")
+                    else "All evidence required for this managed QA decision is inline. Do not use any "
+                    "tools. Do not invoke commands, browsers, write tools, subagents, or permission prompts. "
+                )
+                + "A truncated "
                 "output excerpt does not invalidate the Runner-observed command, exit code, or output hash in the "
                 "authoritative manifest. Trace changed behavior through every API, background worker, database, "
                 "authorization, contract/SDK, and frontend boundary that applies. Verify at least one negative or "
@@ -3642,30 +3685,6 @@ class ProductionRunner:
                         if str(defect.get("defect_id", "")) not in existing_ids
                     )
                 qa_exhausted = qa_cycle >= spec.max_qa_cycles
-                if current_board_status == "测试中":
-                    ok_return, err_return = self._do_state_transition(
-                        spec.authority_root, task_id, "QA", "测试中", "已退回", "李开发",
-                        f"QA 未通过语义覆盖门禁：{qa_output.summary}；命令退出码: {list(test_exit_codes)}", spec.task_type,
-                    )
-                    if not ok_return:
-                        return RunnerResult(
-                            success=False, state=RunnerState.FAILED.value, task_id=task_id,
-                            candidate_commit=candidate_commit,
-                            message=f"Failed to return QA failure to 已退回: {err_return}",
-                        )
-                    current_board_status = "已退回"
-                    if not qa_exhausted:
-                        ok_reclaim, err_reclaim = self._do_state_transition(
-                            spec.authority_root, task_id, "DEV", "已退回", "进行中", "李开发",
-                            "Builder 重新认领任务修复 QA 缺陷", spec.task_type,
-                        )
-                        if not ok_reclaim:
-                            return RunnerResult(
-                                success=False, state=RunnerState.FAILED.value, task_id=task_id,
-                                candidate_commit=candidate_commit,
-                                message=f"Failed to reclaim QA failure for Builder: {err_reclaim}",
-                            )
-                        current_board_status = "进行中"
                 defects_history.append({
                     "cycle": qa_cycle,
                     "role": "QA",
@@ -3677,6 +3696,52 @@ class ProductionRunner:
                     ),
                     "protocol_diagnostic": qa_protocol_fallback_diagnostic,
                 })
+                if current_board_status == "测试中":
+                    ok_return, err_return = self._do_state_transition(
+                        spec.authority_root, task_id, "QA", "测试中", "已退回", "李开发",
+                        f"QA 未通过语义覆盖门禁：{qa_output.summary}；命令退出码: {list(test_exit_codes)}", spec.task_type,
+                    )
+                    if not ok_return:
+                        return RunnerResult(
+                            success=False, state=RunnerState.FAILED.value, task_id=task_id,
+                            candidate_commit=candidate_commit,
+                            candidate_generation=candidate_generation,
+                            evidence_ids=tuple(evidence_ids),
+                            message=f"Failed to return QA failure to 已退回: {err_return}",
+                            diagnostics={"defects": defects_history},
+                        )
+                    current_board_status = "已退回"
+                    if not qa_exhausted:
+                        ok_reclaim, err_reclaim = self._do_state_transition(
+                            spec.authority_root, task_id, "DEV", "已退回", "进行中", "李开发",
+                            "Builder 重新认领任务修复 QA 缺陷", spec.task_type,
+                        )
+                        if not ok_reclaim:
+                            reclaim_msg = f"Failed to reclaim QA failure for Builder: {err_reclaim}"
+                            checkpoint = replace(
+                                checkpoint,
+                                state=RunnerState.FAILED.value,
+                                current_role="BUILDER",
+                                candidate_commit=candidate_commit,
+                                candidate_generation=candidate_generation,
+                                review_cycle=review_cycle,
+                                qa_cycle=qa_cycle,
+                                total_attempts=total_attempts,
+                                evidence_ids=tuple(evidence_ids),
+                                defects_history=tuple(defects_history),
+                                last_error=reclaim_msg,
+                                updated_at=time.time(),
+                            )
+                            self.checkpoint_store.save_checkpoint(checkpoint)
+                            return RunnerResult(
+                                success=False, state=RunnerState.FAILED.value, task_id=task_id,
+                                candidate_commit=candidate_commit,
+                                candidate_generation=candidate_generation,
+                                evidence_ids=tuple(evidence_ids),
+                                message=reclaim_msg,
+                                diagnostics={"defects": defects_history},
+                            )
+                        current_board_status = "进行中"
                 if qa_exhausted:
                     pause_message = (
                         f"QA semantic or command gate failed and exceeded max QA cycles "

@@ -84,6 +84,18 @@ def _get_git_commit(worktree_dir: str) -> str:
         errors="replace",
     ).strip()
 
+def _win_fs_path(path: str) -> str:
+    """Apply Windows extended-length prefix when a path approaches MAX_PATH (260)."""
+    if not sys.platform.startswith("win"):
+        return path
+    abs_path = os.path.abspath(path)
+    if abs_path.startswith("\\\\?\\") or len(abs_path) < 240:
+        return abs_path
+    if abs_path.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + abs_path.lstrip("\\")
+    return "\\\\?\\" + abs_path
+
+
 def _build_reviewer_diff_bundle(
     worktree_dir: str,
     baseline_commit: str,
@@ -176,15 +188,15 @@ def _build_reviewer_diff_bundle(
         artifact_dir = os.path.realpath(os.path.join(worktree_dir, ".yy-flow", "runner_artifacts"))
         if os.path.commonpath([os.path.realpath(worktree_dir), artifact_dir]) != os.path.realpath(worktree_dir):
             raise ProductionRunnerError("Reviewer artifact path escaped the worktree (Fail-Closed).")
-        os.makedirs(artifact_dir, exist_ok=True)
-        artifact_path = os.path.join(artifact_dir, f"review-{candidate_commit.lower()}.diff")
+        os.makedirs(_win_fs_path(artifact_dir), exist_ok=True)
+        artifact_path = os.path.join(artifact_dir, f"r-{candidate_commit[:12].lower()}.diff")
         encoded = bundle.encode("utf-8")
-        tmp_path = artifact_path + f".{uuid.uuid4().hex}.tmp"
-        with open(tmp_path, "xb") as handle:
+        tmp_path = artifact_path + f".{uuid.uuid4().hex[:8]}.tmp"
+        with open(_win_fs_path(tmp_path), "xb") as handle:
             handle.write(encoded)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, artifact_path)
+        os.replace(_win_fs_path(tmp_path), _win_fs_path(artifact_path))
         return (
             "LARGE DIFF NOTICE: the complete immutable bundle was not silently truncated.\n"
             f"characters={len(bundle)} sha256={hashlib.sha256(encoded).hexdigest()}\n"

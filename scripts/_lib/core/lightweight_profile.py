@@ -409,7 +409,9 @@ def _collect_runner_checks(runner, spec, worktree: str, candidate: str):
         "pass" if scan.get("passed") and int(scan.get("exit_code")) == 0 else "business",
     ))
     for command in commands:
-        valid, error, argv = _validate_qa_test_command(command, worktree)
+        valid, error, argv = _validate_qa_test_command(
+            command, worktree, project_root=getattr(spec, "project_root", None)
+        )
         if not valid:
             raise LiteEnvironmentError(f"受控测试命令无法执行，已暂停: {error}")
         emit = getattr(runner, "_emit_progress", None)

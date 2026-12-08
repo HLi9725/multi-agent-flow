@@ -5,6 +5,7 @@ import time
 import json
 import stat
 import hashlib
+import uuid
 from typing import List, Dict, Any
 
 from .worktree_schema import (
@@ -256,7 +257,7 @@ class WorktreeManager:
             raise
 
         # 2. Atomic publish of Registry via create-if-absent
-        tmp_filename = f".tmp-{worktree_id}-{os.getpid()}-{time.time_ns()}.json"
+        tmp_filename = f".t-{os.getpid()}-{uuid.uuid4().hex[:8]}.json"
         tmp_path = os.path.join(self.registry_dir, tmp_filename)
         tmp_created = False
         try:

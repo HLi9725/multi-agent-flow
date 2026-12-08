@@ -283,7 +283,91 @@ def _build_qa_subprocess_env() -> Dict[str, str]:
     return clean_env
 
 
-def _validate_qa_test_command(test_cmd: str, worktree_dir: str) -> Tuple[bool, Optional[str], List[str]]:
+def _is_inside_dir(path: str, directory: str) -> bool:
+    norm_dir = os.path.normcase(os.path.realpath(directory))
+    for candidate in (os.path.abspath(path), os.path.realpath(path)):
+        try:
+            if os.path.commonpath([norm_dir, os.path.normcase(candidate)]) == norm_dir:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _is_venv_python(exe_path: str) -> bool:
+    venv_root = os.path.dirname(os.path.dirname(os.path.abspath(exe_path)))
+    return os.path.isfile(os.path.join(venv_root, "pyvenv.cfg"))
+
+
+def _resolve_qa_python_executable(
+    worktree_dir: str,
+    runner_args: Sequence[str],
+    project_root: Optional[str] = None,
+) -> Optional[str]:
+    """Resolve a trusted Python interpreter outside the candidate worktree.
+
+    Prefers an explicit YY_FLOW_QA_PYTHON override, an already-active venv
+    interpreter, or a project_root .venv (including monorepo subdirs like
+    backend/.venv matching the test target), while strictly refusing any
+    executable located inside the Builder-writable worktree_dir.
+    """
+    env_py = os.environ.get("YY_FLOW_QA_PYTHON", "").strip()
+    if env_py and os.path.isfile(env_py) and not _is_inside_dir(env_py, worktree_dir):
+        return os.path.abspath(env_py)
+
+    if sys.executable and _is_venv_python(sys.executable) and not _is_inside_dir(sys.executable, worktree_dir):
+        return os.path.abspath(sys.executable)
+
+    if project_root and os.path.isdir(project_root):
+        venv_roots: List[str] = []
+        seen_roots = set()
+
+        def _add_venv_root(root_dir: str) -> None:
+            for name in (".venv", "venv"):
+                cand = os.path.join(root_dir, name)
+                norm = os.path.normcase(os.path.abspath(cand))
+                if norm not in seen_roots:
+                    seen_roots.add(norm)
+                    venv_roots.append(cand)
+
+        for arg in runner_args:
+            if not arg or arg.startswith("-"):
+                continue
+            normalized = arg.replace("\\", "/").strip("/")
+            if "/" in normalized:
+                top_dir = normalized.split("/", 1)[0]
+                if top_dir and top_dir not in (".", ".."):
+                    sub_root = os.path.join(project_root, top_dir)
+                    if os.path.isdir(sub_root):
+                        _add_venv_root(sub_root)
+
+        _add_venv_root(project_root)
+
+        rel_bins = (
+            (os.path.join("Scripts", "python.exe"),)
+            if sys.platform.startswith("win")
+            else (os.path.join("bin", "python"), os.path.join("bin", "python3"))
+        )
+        for venv_root in venv_roots:
+            for rel_bin in rel_bins:
+                cand_py = os.path.join(venv_root, rel_bin)
+                if (
+                    os.path.isfile(cand_py)
+                    and _is_venv_python(cand_py)
+                    and not _is_inside_dir(cand_py, worktree_dir)
+                ):
+                    return os.path.abspath(cand_py)
+
+    if sys.executable:
+        return os.path.abspath(sys.executable)
+    return None
+
+
+def _validate_qa_test_command(
+    test_cmd: str,
+    worktree_dir: str,
+    project_root: Optional[str] = None,
+) -> Tuple[bool, Optional[str], List[str]]:
     """严格校验 QA 测试命令族、受控参数与路径边界（P2 门禁）"""
     if not test_cmd or not test_cmd.strip():
         return False, "QA test command cannot be empty", []
@@ -369,13 +453,15 @@ def _validate_qa_test_command(test_cmd: str, worktree_dir: str) -> Tuple[bool, O
     # pinned to the interpreter that launched the Runner; other allowlisted
     # tools must resolve outside the candidate workspace to prevent PATH shadowing.
     if base_bin in python_bins:
-        if not sys.executable:
+        resolved_py = _resolve_qa_python_executable(worktree_dir, runner_args, project_root=project_root)
+        if not resolved_py:
             return False, "[INFRA_TOOL_MISSING] Runner Python executable is unavailable", []
-        resolved_args = [os.path.realpath(sys.executable), *args[1:]]
+        resolved_args = [resolved_py, *args[1:]]
     elif base_bin in {"pytest", "pytest.exe"}:
-        if not sys.executable:
+        resolved_py = _resolve_qa_python_executable(worktree_dir, runner_args, project_root=project_root)
+        if not resolved_py:
             return False, "[INFRA_TOOL_MISSING] Runner Python executable is unavailable", []
-        resolved_args = [os.path.realpath(sys.executable), "-m", "pytest", *args[1:]]
+        resolved_args = [resolved_py, "-m", "pytest", *args[1:]]
     else:
         resolved_bin = shutil.which(raw_bin)
         if not resolved_bin:
