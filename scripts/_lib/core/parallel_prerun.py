@@ -708,7 +708,9 @@ def _execute_isolated(
                 overall = "NOT_EXECUTED"
                 reason = "non_local_command"
                 continue
-            valid, error, args = _validate_qa_test_command(command, checkout)
+            valid, error, args = _validate_qa_test_command(
+                command, checkout, project_root=source_worktree
+            )
             if not valid:
                 item = _placeholder(command, "NOT_EXECUTED")
                 item["summary"] = error or "NOT_EXECUTED"
@@ -716,9 +718,14 @@ def _execute_isolated(
                 overall = "NOT_EXECUTED"
                 reason = error or "command_rejected"
                 continue
+        cmd_env = dict(env)
+        if not command.startswith("git diff --check"):
+            wt_py_env = _build_qa_subprocess_env(checkout, args)
+            if wt_py_env.get("PYTHONPATH"):
+                cmd_env["PYTHONPATH"] = wt_py_env["PYTHONPATH"]
         started = time.monotonic()
         exit_code, output, blocked = _run_cancellable(
-            args, checkout, env, event, cancel_check, timeout_seconds,
+            args, checkout, cmd_env, event, cancel_check, timeout_seconds,
         )
         duration = round(max(0.0, time.monotonic() - started), 6)
         machine_seconds += duration

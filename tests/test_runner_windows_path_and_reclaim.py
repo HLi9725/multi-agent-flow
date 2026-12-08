@@ -221,3 +221,23 @@ def test_qa_command_discovers_main_repo_venv_even_when_project_root_equals_workt
     assert os.path.normcase(argv[0]) == os.path.normcase(str(backend_py))
 
 
+def test_runner_qa_env_uses_command_args_reviewer_convergence_and_env_dependency_gate():
+    from scripts._lib.core import parallel_prerun
+
+    runner_src = inspect.getsource(ProductionRunner)
+    # 1. QA subprocess env must use per-command `command_args`, never stale outer `cmd_args`
+    assert "_build_qa_subprocess_env(worktree_dir, command_args)" in runner_src
+    assert "_build_qa_subprocess_env(worktree_dir, cmd_args)" not in runner_src
+    # 2. Re-review prompt injects prior defects convergence context
+    assert "RE-REVIEW CONTEXT" in runner_src
+    assert "Prior defects to verify fixed" in runner_src
+    # 3. pytest exit 4 + ModuleNotFoundError classified as infrastructure failure (not blamed on Builder)
+    assert '"EnvironmentDependencyMissing"' in runner_src
+    assert "ModuleNotFoundError:" in runner_src
+
+    # 4. parallel_prerun passes project_root and injects worktree PYTHONPATH
+    prerun_src = inspect.getsource(parallel_prerun)
+    assert "project_root=source_worktree" in prerun_src
+    assert "_build_qa_subprocess_env(checkout, args)" in prerun_src
+
+

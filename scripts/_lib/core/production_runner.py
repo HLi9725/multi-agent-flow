@@ -2234,6 +2234,22 @@ class ProductionRunner:
                         message=f"Unable to prepare trusted Reviewer evidence: {exc}",
                     )
 
+                prior_rejection_context = ""
+                if defects_history:
+                    prior_entry = defects_history[-1]
+                    prior_role = str(prior_entry.get("role") or "REVIEWER")
+                    prior_defects_payload = prior_entry.get("defects") or []
+                    prior_summary = str(prior_entry.get("summary") or "")
+                    prior_rejection_context = (
+                        f"RE-REVIEW CONTEXT (review_cycle={review_cycle}, candidate_generation={candidate_generation}):\n"
+                        f"The previous candidate was returned by {prior_role} with summary: {prior_summary}\n"
+                        f"Prior defects to verify fixed:\n"
+                        f"{json.dumps(prior_defects_payload, ensure_ascii=False, indent=2)}\n"
+                        "Convergence rule: Focus first on verifying that every prior defect is genuinely fixed and "
+                        "that the fix introduced no regressions or new P0/P1 defects. Do NOT reject for speculative "
+                        "concerns, style preferences, or P2 nitpicks on unrelated unchanged code.\n\n"
+                    )
+
                 reviewer_prompt = (
                     (getattr(spec, 'custom_prompts', {}) or {}).get("REVIEWER")
                     or f"You are Antigravity Reviewer for Task {task_id}.\n"
@@ -2241,6 +2257,7 @@ class ProductionRunner:
                     f"Acceptance Criteria: {spec.acceptance_criteria}\n"
                     f"Baseline Commit: {spec.baseline_commit}\n"
                     f"Candidate Commit: {candidate_commit}\n\n"
+                    f"{prior_rejection_context}"
                     "Runner-owned immutable security scan evidence (exit 0 is PASS; exit 1 MUST be REJECT):\n"
                     f"{json.dumps(reviewer_security_scan, ensure_ascii=False, indent=2)}\n\n"
                     "Review ONLY the immutable evidence below. You may use read/search tools solely for a "
@@ -2987,7 +3004,7 @@ class ProductionRunner:
                             test_proc = subprocess.run(
                                 command_args,
                                 cwd=worktree_dir,
-                                env=_build_qa_subprocess_env(worktree_dir, cmd_args),
+                                env=_build_qa_subprocess_env(worktree_dir, command_args),
                                 capture_output=True,
                                 text=True,
                                 encoding="utf-8",
@@ -3020,6 +3037,22 @@ class ProductionRunner:
                     execution_summary = _summarize_qa_command_output(
                         command, exit_code, output_material
                     )
+                    if (
+                        exit_code == 4
+                        and execution_summary.get("executed") in (None, 0)
+                        and (
+                            "ModuleNotFoundError:" in output_material
+                            or "ImportError while loading conftest" in output_material
+                        )
+                    ):
+                        infrastructure_failures.append({
+                            "command": command,
+                            "error_type": "EnvironmentDependencyMissing",
+                            "message": (
+                                f"QA command exited 4 before running tests due to missing Python environment "
+                                f"dependency (check project .venv / YY_FLOW_QA_PYTHON): {execution_summary['text']}"
+                            ),
+                        })
                     command_results.append({
                         "command": command,
                         "exit_code": exit_code,
