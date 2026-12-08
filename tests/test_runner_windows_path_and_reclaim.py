@@ -163,3 +163,16 @@ def test_builder_rework_does_not_reuse_session_id_and_qa_large_diff_prompt_is_co
     assert "do not reject solely because the diff is externalized" in src
 
 
+def test_qa_subprocess_env_prepends_worktree_subdir_to_pythonpath(tmp_path):
+    from scripts._lib.core import runner_commands
+
+    wt = tmp_path / "wt_t0001"
+    (wt / "backend" / "app" / "tests").mkdir(parents=True)
+    env = runner_commands._build_qa_subprocess_env(
+        str(wt), ["python", "-m", "pytest", "-q", "backend/app/tests"]
+    )
+    entries = env["PYTHONPATH"].split(os.pathsep)
+    assert os.path.normcase(entries[0]) == os.path.normcase(str((wt / "backend").resolve()))
+    assert os.path.normcase(str(wt.resolve())) in [os.path.normcase(e) for e in entries]
+
+

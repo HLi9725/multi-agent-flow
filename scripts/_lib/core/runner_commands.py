@@ -264,8 +264,17 @@ def _derive_command_failure_defects(
     return defects
 
 
-def _build_qa_subprocess_env() -> Dict[str, str]:
-    """Create a deterministic test environment without inherited host credentials."""
+def _build_qa_subprocess_env(
+    worktree_dir: Optional[str] = None,
+    command_args: Sequence[str] = (),
+) -> Dict[str, str]:
+    """Create a deterministic test environment without inherited host credentials.
+
+    When worktree_dir is provided, prepends candidate worktree package roots
+    (such as <worktree>/backend or <worktree>/src) to PYTHONPATH so that
+    editable installs in a shared project_root .venv never shadow the candidate
+    code under test.
+    """
     clean_env = {
         key: value
         for key, value in os.environ.items()
@@ -280,6 +289,35 @@ def _build_qa_subprocess_env() -> Dict[str, str]:
         "NPM_CONFIG_FUND": "false",
         "NPM_CONFIG_UPDATE_NOTIFIER": "false",
     })
+    if worktree_dir and os.path.isdir(worktree_dir):
+        python_roots: List[str] = []
+        seen = set()
+
+        def _add_root(path: str) -> None:
+            abs_p = os.path.abspath(path)
+            norm = os.path.normcase(abs_p)
+            if norm not in seen and os.path.isdir(abs_p) and _is_inside_dir(abs_p, worktree_dir):
+                seen.add(norm)
+                python_roots.append(abs_p)
+
+        for arg in command_args[1:]:
+            if not isinstance(arg, str) or not arg or arg.startswith("-"):
+                continue
+            normalized = arg.replace("\\", "/").strip("/")
+            if "/" in normalized:
+                top_dir = normalized.split("/", 1)[0]
+                if top_dir and top_dir not in (".", ".."):
+                    _add_root(os.path.join(worktree_dir, top_dir))
+                    _add_root(os.path.join(worktree_dir, top_dir, "src"))
+
+        _add_root(os.path.join(worktree_dir, "src"))
+        _add_root(worktree_dir)
+
+        if python_roots:
+            existing = clean_env.get("PYTHONPATH", "").strip()
+            if existing:
+                python_roots.append(existing)
+            clean_env["PYTHONPATH"] = os.pathsep.join(python_roots)
     return clean_env
 
 

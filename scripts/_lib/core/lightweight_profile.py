@@ -342,7 +342,7 @@ def _run_lite_command(argv: Sequence[str], cwd: str, timeout: float) -> subproce
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
-            env=_build_qa_subprocess_env(),
+            env=_build_qa_subprocess_env(cwd, argv),
         )
     except subprocess.TimeoutExpired as exc:
         raise LiteEnvironmentError(f"命令超时，已暂停: {exc}") from exc

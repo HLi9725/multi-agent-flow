@@ -1447,7 +1447,9 @@ class ProductionRunner:
                             self._emit_progress(task_id=task_id, state=RunnerState.BUILDING.value,
                                                 role="RUNNER", event="repair_diagnostics_started",
                                                 message=f"Recovering legacy test diagnostics: {command}")
-                            proc = subprocess.run(argv, cwd=worktree_dir, env=_build_qa_subprocess_env(),
+                            proc = subprocess.run(
+                                argv, cwd=worktree_dir,
+                                env=_build_qa_subprocess_env(worktree_dir, argv),
                                                   capture_output=True, text=True, encoding="utf-8",
                                                   errors="replace", timeout=max(0.001, diagnostic_deadline - time.monotonic()))
                             output = self.evidence_store._mask_text((proc.stdout or "") + "\n" + (proc.stderr or ""))
@@ -2985,7 +2987,7 @@ class ProductionRunner:
                             test_proc = subprocess.run(
                                 command_args,
                                 cwd=worktree_dir,
-                                env=_build_qa_subprocess_env(),
+                                env=_build_qa_subprocess_env(worktree_dir, cmd_args),
                                 capture_output=True,
                                 text=True,
                                 encoding="utf-8",
