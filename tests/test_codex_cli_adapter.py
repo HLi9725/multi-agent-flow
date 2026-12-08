@@ -180,8 +180,20 @@ def test_codex_cli_adapter_command_building_and_no_invalid_a_flag():
     assert "-a" not in cmd_dev_auto
     assert "--approve-for-me" in cmd_dev_auto
     assert "-s" not in cmd_dev_auto  # Mutually exclusive: -s must NOT be present!
+    assert not any(arg.startswith("windows.sandbox=") for arg in cmd_dev_auto)
     if sys.platform.startswith("win"):
-        assert 'windows.sandbox="unelevated"' in cmd_dev_auto
+        assert "--enable" in cmd_dev_auto and cmd_dev_auto[cmd_dev_auto.index("--enable") + 1] == "prefer_mxc"
+        assert "--enable" in cmd_rev and cmd_rev[cmd_rev.index("--enable") + 1] == "prefer_mxc"
+    for backend in ("unelevated", "elevated"):
+        explicit = CodexCliAdapter(is_real_host=False, windows_sandbox_implementation=backend)
+        command = explicit.build_codex_exec_command(req_rev)
+        assert command[command.index("-s") + 1] == "read-only"
+        assert (f'windows.sandbox="{backend}"' in command) == sys.platform.startswith("win")
+        assert "prefer_mxc" not in command
+    no_mxc = CodexCliAdapter(is_real_host=False, prefer_mxc=False)
+    cmd_no_mxc = no_mxc.build_codex_exec_command(req_rev)
+    assert cmd_no_mxc[cmd_no_mxc.index("-s") + 1] == "read-only"
+    assert "prefer_mxc" not in cmd_no_mxc
     common_dir = subprocess.check_output(
         ["git", "rev-parse", "--git-common-dir"], cwd=os.path.abspath("."), text=True
     ).strip()
@@ -760,3 +772,68 @@ def test_codex_qa_cannot_request_write_or_auto_approval(tmp_path):
         adapter.build_codex_exec_command(AgentRequest(
             **base, extra_context={"approve_for_me": True},
         ))
+
+
+def test_find_default_codex_executable_prefers_env_and_windowsapps(monkeypatch, tmp_path):
+    from scripts._lib.hosts import codex_cli_adapter as mod
+
+    env_exe = tmp_path / "env_codex.exe"
+    env_exe.write_text("stub", encoding="utf-8")
+    apps_dir = tmp_path / "ProgramFiles" / "WindowsApps" / "OpenAI.Codex_26.1201.5006.0_x64__test" / "app" / "resources"
+    apps_dir.mkdir(parents=True)
+    apps_exe = apps_dir / "codex.exe"
+    apps_exe.write_text("stub", encoding="utf-8")
+    local_dir = tmp_path / "LocalAppData" / "OpenAI" / "Codex" / "bin" / "oldhash"
+    local_dir.mkdir(parents=True)
+    local_exe = local_dir / "codex.exe"
+    local_exe.write_text("stub", encoding="utf-8")
+
+    monkeypatch.setattr(mod.sys, "platform", "win32")
+    monkeypatch.setattr(mod.shutil, "which", lambda _name: None)
+    monkeypatch.setenv("ProgramFiles", str(tmp_path / "ProgramFiles"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "LocalAppData"))
+
+    # 1. Explicit CODEX_CLI_PATH wins first
+    monkeypatch.setenv("CODEX_CLI_PATH", str(env_exe))
+    assert mod._find_default_codex_executable() == str(env_exe)
+
+    # 2. Without CODEX_CLI_PATH or PATH, WindowsApps wins over stale LOCALAPPDATA cache
+    monkeypatch.delenv("CODEX_CLI_PATH", raising=False)
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    assert mod._find_default_codex_executable() == str(apps_exe)
+
+    # 3. When WindowsApps cannot be enumerated, CODEX_CLI_PATH in ~/.codex/config.toml wins over cache
+    apps_exe.unlink()
+    cfg_exe = tmp_path / "desktop_codex.exe"
+    cfg_exe.write_text("stub", encoding="utf-8")
+    (codex_home / "config.toml").write_text(f"CODEX_CLI_PATH = '{cfg_exe}'\n", encoding="utf-8")
+    assert mod._find_default_codex_executable() == str(cfg_exe)
+
+    # 4. Fallback to LOCALAPPDATA cache when config.toml has no valid binary
+    cfg_exe.unlink()
+    assert mod._find_default_codex_executable() == str(local_exe)
+
+
+def test_prefer_mxc_env_override_and_sandbox_failure_markers(monkeypatch):
+    from scripts._lib.hosts import codex_cli_adapter as mod
+
+    monkeypatch.setattr(mod.sys, "platform", "win32")
+    monkeypatch.setenv("YY_FLOW_CODEX_PREFER_MXC", "0")
+    adapter = CodexCliAdapter(is_real_host=False)
+    req = AgentRequest(
+        session_id="sess_env_mxc",
+        prompt="Inspect files",
+        role="REVIEWER",
+        workspace_dir=os.path.abspath("."),
+    )
+    cmd = adapter.build_codex_exec_command(req)
+    assert "prefer_mxc" not in cmd
+    assert cmd[cmd.index("-s") + 1] == "read-only"
+
+    for sample in (
+        "The file tool could not start",
+        "windows sandbox failed: orchestrator_helper_launch_canceled: ShellExecuteExW failed to launch setup helper: 1223",
+    ):
+        assert mod._is_host_permission_denial(sample) is True

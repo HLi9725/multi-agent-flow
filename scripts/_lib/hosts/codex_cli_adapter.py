@@ -82,27 +82,98 @@ def _is_host_permission_denial(*parts: Optional[str]) -> bool:
         "auto-denied", "auto denied", "requires approval", "approval required",
         "not permitted", "sandbox denied", "access is denied", "access denied",
         "windows sandbox failed", "app runtime provisioning service is unavailable",
+        "the file tool could not start", "orchestrator_helper_launch_canceled",
+        "shellexecuteexw failed",
     ))
+
+
+def _newest_executable(matches: List[str]) -> Optional[str]:
+    candidates = [path for path in matches if os.path.isfile(path)]
+    if not candidates:
+        return None
+
+    def _sort_key(path: str) -> Tuple[float, str]:
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            mtime = 0.0
+        return (mtime, path)
+
+    candidates.sort(key=_sort_key, reverse=True)
+    return candidates[0]
+
+
+def _resolve_prefer_mxc(
+    prefer_mxc: Optional[bool],
+    windows_sandbox_implementation: Optional[str],
+) -> bool:
+    if prefer_mxc is not None:
+        return bool(prefer_mxc)
+    if not sys.platform.startswith("win"):
+        return False
+    raw_env = os.environ.get("YY_FLOW_CODEX_PREFER_MXC")
+    if raw_env is not None and raw_env.strip():
+        normalized = raw_env.strip().lower()
+        if normalized in ("1", "true", "yes", "on"):
+            return True
+        if normalized in ("0", "false", "no", "off"):
+            return False
+    return windows_sandbox_implementation is None
+
+
+def _codex_cli_path_from_user_config() -> Optional[str]:
+    """Read CODEX_CLI_PATH from ~/.codex/config.toml when WindowsApps cannot be enumerated."""
+    codex_home = os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex")
+    config_path = os.path.join(codex_home, "config.toml")
+    if not os.path.isfile(config_path):
+        return None
+    try:
+        with open(config_path, "r", encoding="utf-8", errors="replace") as handle:
+            content = handle.read()
+    except OSError:
+        return None
+    match = re.search(r"""(?m)^\s*CODEX_CLI_PATH\s*=\s*(['"])(.+?)\1\s*$""", content)
+    if not match:
+        return None
+    quote, raw_value = match.group(1), match.group(2).strip()
+    candidate = raw_value.replace("\\\\", "\\") if quote == '"' else raw_value
+    return candidate if candidate and os.path.isfile(candidate) else None
 
 
 def _find_default_codex_executable() -> Optional[str]:
     """Search for the standard Codex CLI executable across environment and default install paths."""
+    env_path = os.environ.get("CODEX_CLI_PATH", "").strip()
+    if env_path and os.path.isfile(env_path):
+        return env_path
+
     which_path = shutil.which("codex")
     if which_path and os.path.isfile(which_path):
         return which_path
 
     if sys.platform.startswith("win"):
+        program_files = os.environ.get("ProgramFiles") or r"C:\Program Files"
+        windows_apps_pattern = os.path.join(
+            program_files, "WindowsApps", "OpenAI.Codex_*", "app", "resources", "codex.exe"
+        )
+        windows_apps_match = _newest_executable(glob.glob(windows_apps_pattern))
+        if windows_apps_match:
+            return windows_apps_match
+
+        config_match = _codex_cli_path_from_user_config()
+        if config_match:
+            return config_match
+
         local_app_data = os.environ.get("LOCALAPPDATA", "")
         if local_app_data:
             pattern = os.path.join(local_app_data, "OpenAI", "Codex", "bin", "*", "codex.exe")
-            matches = glob.glob(pattern)
-            if matches:
-                return matches[0]
+            cached_match = _newest_executable(glob.glob(pattern))
+            if cached_match:
+                return cached_match
             # Alternate standard location
             alt_pattern = os.path.join(local_app_data, "Programs", "OpenAI", "Codex", "*.exe")
-            alt_matches = glob.glob(alt_pattern)
-            if alt_matches:
-                return alt_matches[0]
+            alt_match = _newest_executable(glob.glob(alt_pattern))
+            if alt_match:
+                return alt_match
     return None
 
 
@@ -157,10 +228,11 @@ class CodexCliAdapter(BaseSubprocessAdapter, BaseHostAdapter):
         is_real_host: bool = True,
         default_sandbox_mode: str = "workspace-write",
         default_approval_policy: str = "on-request",
-        windows_sandbox_implementation: str = "unelevated",
+        windows_sandbox_implementation: Optional[str] = None,
+        prefer_mxc: Optional[bool] = None,
         default_timeout_seconds: float = 60.0
     ):
-        if windows_sandbox_implementation not in ALLOWED_WINDOWS_SANDBOX_IMPLEMENTATIONS:
+        if windows_sandbox_implementation is not None and windows_sandbox_implementation not in ALLOWED_WINDOWS_SANDBOX_IMPLEMENTATIONS:
             raise ValueError(
                 "windows_sandbox_implementation must be one of "
                 f"{sorted(ALLOWED_WINDOWS_SANDBOX_IMPLEMENTATIONS)}"
@@ -171,11 +243,9 @@ class CodexCliAdapter(BaseSubprocessAdapter, BaseHostAdapter):
         self._executable_path = executable_path or _find_default_codex_executable()
         self._default_sandbox_mode = default_sandbox_mode
         self._default_approval_policy = default_approval_policy
-        # Production automation must not repeatedly invoke the administrator-only
-        # elevated sandbox bootstrap.  The official unelevated implementation
-        # remains sandboxed and is the supported fallback when elevated setup is
-        # unavailable.  Callers may opt in to elevated only after provisioning it.
+        # Inherit the host backend by default; role permissions are set separately.
         self._windows_sandbox_implementation = windows_sandbox_implementation
+        self._prefer_mxc = _resolve_prefer_mxc(prefer_mxc, windows_sandbox_implementation)
         self._default_timeout_seconds = default_timeout_seconds
         self._running_sessions: Dict[str, Dict[str, Any]] = {}
         self._session_history: Dict[str, Dict[str, Any]] = {}
@@ -201,6 +271,7 @@ class CodexCliAdapter(BaseSubprocessAdapter, BaseHostAdapter):
                 "sandbox_policy": self._default_sandbox_mode,
                 "approval_policy": self._default_approval_policy,
                 "windows_sandbox_implementation": self._windows_sandbox_implementation,
+                "prefer_mxc": self._prefer_mxc,
             })
         )
 
@@ -288,14 +359,13 @@ class CodexCliAdapter(BaseSubprocessAdapter, BaseHostAdapter):
                 "-s", sandbox_mode,
             ]
 
-        if sys.platform.startswith("win"):
-            # Per-invocation override: do not mutate the user's global Codex
-            # configuration. This prevents an unprovisioned elevated sandbox
-            # from opening a UAC installer for every Builder/QA subprocess.
+        if sys.platform.startswith("win") and self._windows_sandbox_implementation is not None:
             cmd[2:2] = [
                 "-c",
                 f'windows.sandbox="{self._windows_sandbox_implementation}"',
             ]
+        elif sys.platform.startswith("win") and self._prefer_mxc:
+            cmd[2:2] = ["--enable", "prefer_mxc"]
 
         if git_common_dir:
             try:
@@ -800,7 +870,12 @@ def create_codex_cli_manifest(
         supported_operating_systems=("windows", "macos", "linux"),
         platform_verifications={"windows": pv_win, "macos": pv_mac, "linux": pv_linux},
         executable_candidates_by_os={
-            "windows": ("codex.exe", "%LOCALAPPDATA%\\OpenAI\\Codex\\bin\\*\\codex.exe"),
+            "windows": (
+                "%CODEX_CLI_PATH%",
+                "codex.exe",
+                "%ProgramFiles%\\WindowsApps\\OpenAI.Codex_*\\app\\resources\\codex.exe",
+                "%LOCALAPPDATA%\\OpenAI\\Codex\\bin\\*\\codex.exe",
+            ),
             "macos": ("codex", "/usr/local/bin/codex"),
             "linux": ("codex", "/usr/bin/codex")
         },
