@@ -4,6 +4,7 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 from scripts._lib.core.adapter_registry import AdapterRegistry
@@ -36,7 +37,9 @@ def _git(repo: Path, *args: str, check: bool = True) -> str:
     return (result.stdout or "").strip()
 
 
-def test_standard_branch_reaches_completed_and_waits_for_user(tmp_path, monkeypatch):
+@pytest.mark.parametrize("recover_precommit", [False, True], ids=["normal", "t0001-precommit-resume"])
+def test_standard_branch_reaches_completed_and_waits_for_user(tmp_path, monkeypatch, recover_precommit):
+    task_id = "T0001" if recover_precommit else "T2202"
     repo = tmp_path / "user-repo"
     repo.mkdir()
     _git(repo, "init")
@@ -62,7 +65,7 @@ def test_standard_branch_reaches_completed_and_waits_for_user(tmp_path, monkeypa
         encoding="utf-8",
     )
     board.write_text(json.dumps([{
-        "id": "T2202",
+        "id": task_id,
         "name": "实现隔离候选",
         "status": "待开始",
         "type": "A",
@@ -79,6 +82,7 @@ def test_standard_branch_reaches_completed_and_waits_for_user(tmp_path, monkeypa
 
     sessions = {}
     reviews = {}
+    dispatched = []
 
     def caps(self):
         return HostCapabilities(
@@ -95,6 +99,7 @@ def test_standard_branch_reaches_completed_and_waits_for_user(tmp_path, monkeypa
         )
 
     def dispatch(self, req):
+        dispatched.append(req.role)
         sessions[req.session_id] = req
         if req.role != "QA":
             reviews[req.session_id] = (req.extra_context or {}).get("review_request_id")
@@ -116,12 +121,12 @@ def test_standard_branch_reaches_completed_and_waits_for_user(tmp_path, monkeypa
                 session_id=handle.session_id,
                 status=AgentStatus.SUCCESS,
                 output="已在隔离工作区写入文件。",
-                partial_results=({"invocation_id": "inv_builder_standard"},),
+                partial_results=({"invocation_id": f"inv_builder_standard_{len(dispatched)}"},),
                 is_real_host=True,
             )
         head = _git(workspace, "rev-parse", "HEAD")
         qa_json = {
-            "task_id": "T2202",
+            "task_id": task_id,
             "baseline_commit": baseline,
             "candidate_commit": head,
             "session_id": handle.session_id,
@@ -159,7 +164,7 @@ def test_standard_branch_reaches_completed_and_waits_for_user(tmp_path, monkeypa
         workspace = Path(request.workspace_dir)
         head = _git(workspace, "rev-parse", "HEAD")
         payload = {
-            "task_id": "T2202",
+            "task_id": task_id,
             "baseline_commit": baseline,
             "candidate_commit": head,
             "session_id": handle.session_id,
@@ -199,7 +204,7 @@ def test_standard_branch_reaches_completed_and_waits_for_user(tmp_path, monkeypa
     )
     spec = load_task_execution_spec(
         project_root=str(repo),
-        task_id="T2202",
+        task_id=task_id,
         authority_root=str(repo),
         overrides={
             "workflow_profile": "standard",
@@ -209,7 +214,30 @@ def test_standard_branch_reaches_completed_and_waits_for_user(tmp_path, monkeypa
             "test_commands": ("python -m pytest",),
         },
     )
-    result = runner.start(spec)
+    if recover_precommit:
+        finalize = runner._finalize_builder_candidate
+
+        def failed_check(*args, **kwargs):
+            raise RuntimeError("Pre-commit pytest did not pass. Full output: simulated-pytest.log")
+
+        monkeypatch.setattr(runner, "_finalize_builder_candidate", failed_check)
+        stopped = runner.start(spec)
+        assert stopped.state == RunnerState.NEEDS_USER_INPUT.value, stopped.message
+        paused = runner.checkpoint_store.load_checkpoint(task_id)
+        assert paused.current_role == "BUILDER"
+        assert not paused.evidence_ids
+        partial = Path(paused.worktree_path) / "isolated_feature.py"
+        original = partial.read_bytes()
+        denied = runner.resume(str(repo), task_id, authority_root=str(repo))
+        assert denied.diagnostics["blocker"]["kind"] == "BUILDER_PRECOMMIT_TEST_FAILED"
+        assert runner.checkpoint_store.load_checkpoint(task_id).total_attempts == paused.total_attempts
+        assert dispatched == ["BUILDER"] and partial.read_bytes() == original
+
+        monkeypatch.setattr(runner, "_finalize_builder_candidate", finalize)
+        result = runner.resume(str(repo), task_id, authority_root=str(repo),
+                               overrides={"recover_partial_builder_changes": True})
+    else:
+        result = runner.start(spec)
 
     assert result.success is True, result.message
     assert result.state == RunnerState.PENDING_USER_ACCEPTANCE.value
@@ -218,7 +246,7 @@ def test_standard_branch_reaches_completed_and_waits_for_user(tmp_path, monkeypa
     cards = json.loads(board.read_text(encoding="utf-8"))
     assert cards[0]["status"] == "已完成"
     assert cards[0]["status"] != "已验收"
-    checkpoint = runner.checkpoint_store.load_checkpoint("T2202")
+    checkpoint = runner.checkpoint_store.load_checkpoint(task_id)
     assert checkpoint.state == RunnerState.PENDING_USER_ACCEPTANCE.value
     assert checkpoint.state != RunnerState.ACCEPTED.value
     assert _git(repo, "rev-parse", "HEAD") == baseline
@@ -227,5 +255,17 @@ def test_standard_branch_reaches_completed_and_waits_for_user(tmp_path, monkeypa
     assert worktree.resolve() != repo.resolve()
     assert _git(worktree, "rev-parse", "HEAD") == result.candidate_commit
     assert (worktree / "isolated_feature.py").is_file()
-    policy = json.loads((repo / "workflow_policies" / "T2202.json").read_text(encoding="utf-8"))
+    policy = json.loads((repo / "workflow_policies" / f"{task_id}.json").read_text(encoding="utf-8"))
     assert policy["execution_mode"] == "standard"
+
+    if recover_precommit:
+        assert dispatched == ["BUILDER", "BUILDER", "REVIEWER", "QA"]
+        records = [evidence.read(key) for key in result.evidence_ids]
+        by_role = {r.metadata.actor_role: r for r in records}
+        roles = [by_role[name] for name in ("BUILDER", "REVIEWER", "QA")]
+        assert len({r.metadata.host_session_id for r in roles}) == 3
+        assert len({r.metadata.host_invocation_id for r in roles}) == 3
+        assert roles[0].metadata.host_invocation_id != paused.builder_invocation_id
+        assert all(r.result_commit == result.candidate_commit and r.metadata.task_id == task_id for r in roles)
+        assert all(r.metadata.host_session_id in sessions for r in roles)
+        assert by_role["QA"].metadata.extra["runner_test_results"][0]["exit_code"] == 0

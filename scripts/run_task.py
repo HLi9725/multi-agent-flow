@@ -9,6 +9,7 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -152,7 +153,7 @@ def _add_host_retry_args(parser):
         "--recover-partial-builder-changes", action="store_true",
         help=(
             "Explicitly authorize the resumed Builder to inspect and complete uncommitted changes "
-            "left by a previously interrupted transient host turn"
+            "left by an interrupted host turn or a failed candidate finalization"
         ),
     )
 
@@ -182,12 +183,44 @@ def cmd_start(args):
     return 0 if result.success else 1
 
 
+def summarize_pytest_report(lines):
+    """Count explicit failure lines. Never return test parameters, values or raw logs."""
+    missing = {}
+    classified = 0
+    failed = None
+    for line in lines:
+        if line.startswith("FAILED "):
+            match = re.search(
+                r" - ValueError: Environment variable ([A-Z_][A-Z0-9_]{0,127}) not found(?: for config value|\s*$)",
+                line,
+            )
+            if match:
+                name = match.group(1)
+                missing[name] = missing.get(name, 0) + 1
+                classified += 1
+        elif re.match(r"^[= ]*\d+ (?:failed|passed|skipped|errors?)\b", line):
+            match = re.search(r"\b(\d+) failed\b", line)
+            if match:
+                failed = int(match.group(1))
+    return {"source": "user_supplied_pytest_report", "failed": failed,
+            "missing_environment_variable_failures": missing,
+            "unclassified_failures": failed - classified if failed is not None and failed >= classified else None}
+
+
 def cmd_status(args):
     project_root = os.path.realpath(args.project_root or os.getcwd())
     authority_root = os.path.realpath(args.authority_root) if args.authority_root else None
 
     runner = _runner_for(project_root, authority_root)
     status_data = runner.get_status(project_root=project_root, task_id=args.task_id, authority_root=authority_root)
+    report = getattr(args, "pytest_report", None)
+    if report:
+        try:
+            with open(report, encoding="utf-8", errors="replace") as stream:
+                status_data["test_report_summary"] = summarize_pytest_report(stream)
+        except OSError as exc:
+            _emit_result({"error": str(exc)})
+            return 1
     _emit_result(status_data)
     return 0
 
@@ -287,6 +320,7 @@ def main():
     p_status.add_argument("--task-id", required=True, help="Task ID")
     p_status.add_argument("--project-root", default=".", help="Project root directory")
     p_status.add_argument("--authority-root", default=None, help="Authoritative board root directory")
+    p_status.add_argument("--pytest-report", help="Summarize a local pytest report supplied by the operator (diagnostic only)")
     p_status.set_defaults(func=cmd_status)
 
     # resume

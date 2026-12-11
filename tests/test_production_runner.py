@@ -444,14 +444,14 @@ def test_transient_host_failure_retries_without_consuming_business_budget(role, 
     "recover_budget,empty_builder_completions,reviewer_protocol_failures,qa_wire_mode",
     [(False, 0, 0, "full"), (True, 0, 0, "full"), (False, 1, 0, "full"), (False, 2, 0, "full"),
      (False, 0, 1, "full"), (False, 0, 0, "semantic"), (False, 0, 0, "repair"),
-     (False, 0, 0, "field-repair"), (False, 0, 0, "invalid")],
+     (False, 0, 0, "field-repair"), (False, 0, 0, "invalid"), (False, 0, 0, "precommit")],
 )
 def test_production_runner_full_pass_pipeline(
     mock_git_repo, tmp_path, monkeypatch, recover_budget, empty_builder_completions,
     reviewer_protocol_failures, qa_wire_mode,
 ):
     repo_dir, baseline_sha = mock_git_repo
-    if empty_builder_completions:
+    if empty_builder_completions or qa_wire_mode == "precommit":
         # Production installations keep Runner control data outside candidate
         # Git changes. Mirror that boundary so an empty Builder cannot create a
         # candidate merely by committing board transitions from this fixture.
@@ -516,8 +516,9 @@ def test_production_runner_full_pass_pipeline(
             dummy_file = os.path.join(target_dir, f"new_feature_{int(time.time()*1000)}.py")
             with open(dummy_file, "w", encoding="utf-8") as f:
                 f.write("def dummy(): return True\n")
-            subprocess.run(["git", "add", "."], cwd=target_dir, check=True, capture_output=True)
-            subprocess.run(["git", "commit", "-m", "feat: add dummy function"], cwd=target_dir, check=True, capture_output=True)
+            if qa_wire_mode != "precommit":
+                subprocess.run(["git", "add", "."], cwd=target_dir, check=True, capture_output=True)
+                subprocess.run(["git", "commit", "-m", "feat: add dummy function"], cwd=target_dir, check=True, capture_output=True)
 
             return AgentResult(
                 session_id=handle.session_id,
@@ -679,6 +680,34 @@ def test_production_runner_full_pass_pipeline(
         ),
         encoding="utf-8",
     )
+
+    if qa_wire_mode == "precommit":
+        finalize = runner._finalize_builder_candidate
+
+        def stopped_check(*args, **kwargs):
+            raise RuntimeError("Pre-commit pytest did not pass. Full output: simulated-pytest.log")
+
+        monkeypatch.setattr(runner, "_finalize_builder_candidate", stopped_check)
+        blocked = runner.start(spec)
+        assert blocked.state == RunnerState.NEEDS_USER_INPUT.value, blocked.message
+        status = runner.get_status(str(repo_dir), "T0088")
+        assert status.get("has_checkpoint"), (blocked.message, status)
+        assert status["blocker"]["kind"] == "BUILDER_PRECOMMIT_TEST_FAILED"
+        assert status["candidate_commit"] is None
+        pending_files = {p: p.read_bytes() for p in repo_dir.glob("new_feature_*.py")}
+        assert pending_files
+        retry = runner.resume(str(repo_dir), "T0088", authority_root=str(repo_dir))
+        assert retry.diagnostics["blocker"] == status["blocker"]
+        assert runner.get_status(str(repo_dir), "T0088")["total_attempts"] == status["total_attempts"]
+        assert builder_calls == 1
+        assert all(p.read_bytes() == content for p, content in pending_files.items())
+        monkeypatch.setattr(runner, "_finalize_builder_candidate", finalize)
+        recovered = runner.resume(str(repo_dir), "T0088", authority_root=str(repo_dir),
+                                  overrides={"recover_partial_builder_changes": True})
+        assert recovered.state == RunnerState.PENDING_USER_ACCEPTANCE.value, recovered.message
+        assert builder_calls == 2 and reviewer_calls == 1
+        assert len(recovered.evidence_ids) >= 3
+        return
 
     result = runner.start(spec)
 
@@ -856,3 +885,18 @@ def test_waiting_task_is_not_claimed_when_adapters_are_missing(mock_git_repo, tm
     assert "Missing adapter" in result.message
     board = json.loads((repo_dir / "user_data" / "board.json").read_text(encoding="utf-8"))
     assert board[0]["status"] == "待开始"
+
+
+def test_t0001_mixed_report_does_not_attribute_every_failure_to_configuration():
+    from scripts.run_task import summarize_pytest_report
+
+    report = [f"FAILED tests/test_report.py::test_case[{i}] - ValueError: Environment variable "
+              "HUMAIN_CHAT_API_KEY not found for config value $HUMAIN_CHAT_API_KEY" for i in range(115)]
+    report += ["FAILED tests/test_other.py::test_other - AssertionError: private detail"] * 6
+    report.append("121 failed, 477 passed, 1 skipped in 33.22s")
+    summary = summarize_pytest_report(report)
+    assert summary["failed"] == 121
+    assert summary["missing_environment_variable_failures"] == {"HUMAIN_CHAT_API_KEY": 115}
+    assert summary["unclassified_failures"] == 6
+    assert "private detail" not in str(summary)
+    assert summarize_pytest_report(report[:-1])["unclassified_failures"] is None

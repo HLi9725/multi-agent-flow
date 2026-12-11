@@ -120,11 +120,31 @@ from .runner_parsers import (
 )
 
 
+def _precommit_test_blocker(checkpoint: RunnerCheckpoint) -> Dict[str, Any]:
+    """Describe a stopped pre-freeze check without reading host-supplied paths."""
+    if (checkpoint.state != RunnerState.NEEDS_USER_INPUT.value
+            or checkpoint.current_role != "BUILDER"
+            or not checkpoint.builder_session_id or not checkpoint.builder_invocation_id):
+        return {}
+    error = str(checkpoint.last_error or "").removeprefix(
+        "Failed to finalize candidate commit from Builder worktree: "
+    )
+    if not error.startswith("Pre-commit pytest did not pass. Full output: "):
+        return {}
+    return {
+        "kind": "BUILDER_PRECOMMIT_TEST_FAILED",
+        "stage": "before_candidate_freeze",
+        "action": "Inspect the original test report and worktree diff. After fixing the test "
+                  "environment, explicitly resume the same task and have Builder recheck its changes.",
+        "resume_args": ["resume", "--task-id", checkpoint.task_id, "--recover-partial-builder-changes"],
+    }
+
+
 def _interrupted_builder_recovery_eligible(checkpoint: RunnerCheckpoint) -> bool:
     """Prove that dirty files can belong to an interrupted Builder host turn."""
     if checkpoint.current_role != "BUILDER":
         return False
-    if _transient_host_failure_kind(checkpoint.last_error) is not None:
+    if _precommit_test_blocker(checkpoint) or _transient_host_failure_kind(checkpoint.last_error) is not None:
         return True
     finalization_error = str(checkpoint.last_error or "").removeprefix(
         "Failed to finalize candidate commit from Builder worktree: "
@@ -1575,7 +1595,9 @@ class ProductionRunner:
                 builder_pre_fingerprint = workspace_fingerprint(worktree_dir)
 
                 if builder_pre_status:
-                    interrupted_builder_turn = _interrupted_builder_recovery_eligible(checkpoint)
+                    interrupted_builder_turn = _interrupted_builder_recovery_eligible(checkpoint) or (
+                        is_builder_resume and bool(_precommit_test_blocker(existing_checkpoint))
+                    )
                     changed_paths = candidate_paths(worktree_dir)
                     if not (
                         interrupted_builder_turn
@@ -4011,6 +4033,7 @@ class ProductionRunner:
                 "evidence_ids": list(ckpt.evidence_ids),
                 "confirmation_request_id": ckpt.confirmation_request_id,
                 "last_error": ckpt.last_error,
+                "blocker": _precommit_test_blocker(ckpt) or None,
                 # Permission reasons belong to the active APPROVAL_REQUIRED
                 # state.  Keep the transcript under historical diagnostics
                 # after recovery, but do not present a stale reason as the
@@ -4378,6 +4401,14 @@ class ProductionRunner:
                 candidate_commit=ckpt.candidate_commit,
                 evidence_ids=ckpt.evidence_ids,
                 message="Completion write-ahead intent could not be reconciled with the authoritative board.",
+            )
+
+        blocker = _precommit_test_blocker(ckpt)
+        if blocker and not (overrides or {}).get("recover_partial_builder_changes"):
+            return RunnerResult(
+                success=False, state=ckpt.state, task_id=task_id,
+                candidate_commit=ckpt.candidate_commit, evidence_ids=ckpt.evidence_ids,
+                message=blocker["action"], diagnostics={"blocker": blocker},
             )
 
         return self._execute_with_checkpoint_guard(

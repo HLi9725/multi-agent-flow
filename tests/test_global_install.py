@@ -10,7 +10,7 @@ import json
 import os
 import subprocess
 import sys
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr
 from pathlib import Path
 
 from scripts._lib.core.file_lock import acquire_lock, release_lock
@@ -22,15 +22,22 @@ PS1 = REPO / "scripts" / "install_global.ps1"
 SH = REPO / "scripts" / "install_global.sh"
 
 
-def _env(tmp: Path, **extra: str) -> dict:
-    env = os.environ.copy()
+def _fake_git_settings(tmp: Path, **extra: str) -> dict:
+    env = {}
     env["YY_FLOW_GIT_ARGV"] = json.dumps([sys.executable, str(FAKE)])
     env["FAKE_GIT_LOG"] = str(tmp / "git.log")
     env["FAKE_GIT_SHA"] = extra.pop("FAKE_GIT_SHA", "a" * 40)
-    env.pop("FAKE_GIT_FAIL_CMD", None)
-    env.pop("FAKE_GIT_DIRTY", None)
     env.update(extra)
     return env
+
+
+@pytest.fixture
+def fake_git_env(tmp_path, monkeypatch):
+    for key in ("FAKE_GIT_FAIL_CMD", "FAKE_GIT_DIRTY"):
+        monkeypatch.delenv(key, raising=False)
+    for key, value in _fake_git_settings(tmp_path).items():
+        monkeypatch.setenv(key, value)
+    return monkeypatch
 
 
 def test_defaults_are_stable_source_and_main() -> None:
@@ -45,25 +52,20 @@ def test_defaults_are_stable_source_and_main() -> None:
     assert "status=$?" in SH.read_text(encoding="utf-8")
 
 
-def test_install_records_sha_and_keeps_previous(tmp_path: Path) -> None:
+def test_install_records_sha_and_keeps_previous(tmp_path: Path, fake_git_env) -> None:
     dest = tmp_path / "canon"
-    os.environ.update(_env(tmp_path, FAKE_GIT_SHA="a" * 40))
-    try:
-        result = install(DEFAULT_SOURCE, "main", str(dest))
-        assert result["sha"] == "a" * 40
-        record = json.loads((dest / "install-record.json").read_text(encoding="utf-8"))
-        assert record["source"] == DEFAULT_SOURCE
-        assert record["ref"] == "main"
-        assert (dest / "scripts" / "mcp_server.py").is_file()
-        assert (dest / ".yy-flow-shared").is_file()
-        log = (tmp_path / "git.log").read_text(encoding="utf-8")
-        assert "pull" not in log
-        assert "fetch" in log and "checkout" in log
-        os.environ["FAKE_GIT_SHA"] = "b" * 40
-        updated = install(DEFAULT_SOURCE, "v1", str(dest))
-    finally:
-        for key in ("YY_FLOW_GIT_ARGV", "FAKE_GIT_SHA", "FAKE_GIT_LOG"):
-            os.environ.pop(key, None)
+    result = install(DEFAULT_SOURCE, "main", str(dest))
+    assert result["sha"] == "a" * 40
+    record = json.loads((dest / "install-record.json").read_text(encoding="utf-8"))
+    assert record["source"] == DEFAULT_SOURCE
+    assert record["ref"] == "main"
+    assert (dest / "scripts" / "mcp_server.py").is_file()
+    assert (dest / ".yy-flow-shared").is_file()
+    log = (tmp_path / "git.log").read_text(encoding="utf-8")
+    assert "pull" not in log
+    assert "fetch" in log and "checkout" in log
+    fake_git_env.setenv("FAKE_GIT_SHA", "b" * 40)
+    updated = install(DEFAULT_SOURCE, "v1", str(dest))
     assert updated["sha"] == "b" * 40
     previous = Path(str(dest) + ".previous")
     assert previous.is_dir()
@@ -71,57 +73,52 @@ def test_install_records_sha_and_keeps_previous(tmp_path: Path) -> None:
     assert "sha=" + ("b" * 40) in (dest / "README.md").read_text(encoding="utf-8")
 
 
-def test_dirty_running_and_fetch_failure(tmp_path: Path) -> None:
+def test_dirty_running_and_fetch_failure(tmp_path: Path, fake_git_env) -> None:
     dest = tmp_path / "canon"
     dest.mkdir()
     (dest / ".git").mkdir()
     (dest / "README.md").write_text("old\n", encoding="utf-8")
     (dest / "install-record.json").write_text("{}\n", encoding="utf-8")
-    os.environ.update(_env(tmp_path, FAKE_GIT_DIRTY="1"))
+    fake_git_env.setenv("FAKE_GIT_DIRTY", "1")
     try:
-        try:
-            install(DEFAULT_SOURCE, "main", str(dest))
-            raised = False
-        except Exception as exc:
-            raised = True
-            assert exc.code == "DIRTY"
-        assert raised
-        assert (dest / "README.md").read_text(encoding="utf-8") == "old\n"
-        log = (tmp_path / "git.log").read_text(encoding="utf-8")
-        assert '"fetch"' not in log
-        (dest / ".yy-flow-running").write_text("pid\n", encoding="utf-8")
-        os.environ["FAKE_GIT_DIRTY"] = "0"
-        try:
-            install(DEFAULT_SOURCE, "main", str(dest))
-            running = False
-        except Exception as exc:
-            running = exc.code == "RUNNING"
-        assert running
-        os.environ["FAKE_GIT_FAIL_CMD"] = "fetch"
-        os.environ["FAKE_GIT_DIRTY"] = ""
-        (dest / ".yy-flow-running").unlink()
-        (dest / ".git").rmdir()
-        try:
-            install(DEFAULT_SOURCE, "main", str(dest))
-            failed = False
-        except Exception as exc:
-            failed = True
-            assert "3" in exc.message
-        assert failed
-        assert (dest / "README.md").read_text(encoding="utf-8") == "old\n"
-        assert not (dest / "install-record.json").read_text(encoding="utf-8").startswith('{"source"')
-    finally:
-        for key in ("YY_FLOW_GIT_ARGV", "FAKE_GIT_SHA", "FAKE_GIT_LOG", "FAKE_GIT_DIRTY", "FAKE_GIT_FAIL_CMD"):
-            os.environ.pop(key, None)
+        install(DEFAULT_SOURCE, "main", str(dest))
+        raised = False
+    except Exception as exc:
+        raised = True
+        assert exc.code == "DIRTY"
+    assert raised
+    assert (dest / "README.md").read_text(encoding="utf-8") == "old\n"
+    log = (tmp_path / "git.log").read_text(encoding="utf-8")
+    assert '"fetch"' not in log
+    (dest / ".yy-flow-running").write_text("pid\n", encoding="utf-8")
+    fake_git_env.setenv("FAKE_GIT_DIRTY", "0")
+    try:
+        install(DEFAULT_SOURCE, "main", str(dest))
+        running = False
+    except Exception as exc:
+        running = exc.code == "RUNNING"
+    assert running
+    fake_git_env.setenv("FAKE_GIT_FAIL_CMD", "fetch")
+    fake_git_env.setenv("FAKE_GIT_DIRTY", "")
+    (dest / ".yy-flow-running").unlink()
+    (dest / ".git").rmdir()
+    try:
+        install(DEFAULT_SOURCE, "main", str(dest))
+        failed = False
+    except Exception as exc:
+        failed = True
+        assert "3" in exc.message
+    assert failed
+    assert (dest / "README.md").read_text(encoding="utf-8") == "old\n"
+    assert not (dest / "install-record.json").read_text(encoding="utf-8").startswith('{"source"')
 
 
-def test_lock_blocks_update(tmp_path: Path) -> None:
+def test_lock_blocks_update(tmp_path: Path, fake_git_env) -> None:
     dest = tmp_path / "canon"
     dest.mkdir()
     (dest / "install-record.json").write_text("{}\n", encoding="utf-8")
     (dest / ".yy-flow-shared").write_text("", encoding="utf-8")
     handle = acquire_lock(str(dest) + ".install.lock", blocking=False)
-    os.environ.update(_env(tmp_path))
     try:
         try:
             install(DEFAULT_SOURCE, "main", str(dest))
@@ -133,8 +130,6 @@ def test_lock_blocks_update(tmp_path: Path) -> None:
         assert not (dest / "scripts" / "mcp_server.py").exists()
     finally:
         release_lock(handle)
-        for key in ("YY_FLOW_GIT_ARGV", "FAKE_GIT_SHA", "FAKE_GIT_LOG"):
-            os.environ.pop(key, None)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell 5.1 installer")
@@ -154,7 +149,7 @@ def test_powershell_parses_and_propagates_failure(tmp_path: Path) -> None:
         check=False,
     )
     assert parsed.returncode == 0, parsed.stderr
-    env = _env(tmp_path, FAKE_GIT_FAIL_CMD="fetch")
+    env = {**os.environ, **_fake_git_settings(tmp_path, FAKE_GIT_FAIL_CMD="fetch"), "FAKE_GIT_DIRTY": "0"}
     failed = subprocess.run(
         ["powershell.exe", "-NoProfile", "-File", str(PS1), "-Dest", str(tmp_path / "canon"), "-Ref", "main"],
         cwd=str(REPO),
@@ -209,12 +204,13 @@ def _local_origin_env(origin: Path) -> dict[str, str]:
     }
 
 
-def _install_main(dest: Path) -> tuple[int, str, str]:
-    err = io.StringIO()
-    out = io.StringIO()
-    with redirect_stderr(err), redirect_stdout(out):
-        code = main(["--dest", str(dest), "--ref", "main", "--source", DEFAULT_SOURCE, "--json"])
-    return code, out.getvalue(), err.getvalue()
+def _install_main(dest: Path, env: dict) -> tuple[int, str, str]:
+    proc = subprocess.run(
+        [sys.executable, "-m", "scripts._lib.onboarding.global_install", "--dest", str(dest),
+         "--ref", "main", "--source", DEFAULT_SOURCE, "--json"],
+        cwd=REPO, env=env, capture_output=True, encoding="utf-8", timeout=60,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
 
 
 def test_def_t0048_6_real_git_ignores_own_markers(tmp_path: Path) -> None:
@@ -235,43 +231,24 @@ def test_def_t0048_6_real_git_ignores_own_markers(tmp_path: Path) -> None:
     gitconfig = Path.home() / ".gitconfig"
     before_config = gitconfig.read_bytes() if gitconfig.is_file() else None
     dest = tmp_path / "canon"
-    keys = (
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_KEY_0",
-        "GIT_CONFIG_VALUE_0",
-        "GIT_CONFIG_KEY_1",
-        "GIT_CONFIG_VALUE_1",
-        "GIT_CONFIG_KEY_2",
-        "GIT_CONFIG_VALUE_2",
-        "GIT_TERMINAL_PROMPT",
-        "YY_FLOW_GIT_ARGV",
-    )
-    saved = {key: os.environ.get(key) for key in keys}
-    os.environ.pop("YY_FLOW_GIT_ARGV", None)
-    os.environ.update(_local_origin_env(origin))
-    try:
-        first, out, err = _install_main(dest)
-        assert first == 0, err
-        assert json.loads(out)["ok"] is True
-        assert (dest / "scripts" / "mcp_server.py").is_file()
-        assert (dest / ".yy-flow-shared").is_file()
-        assert (dest / "install-record.json").is_file()
-        second, out2, err2 = _install_main(dest)
-        assert second == 0, err2
-        assert json.loads(out2)["ok"] is True
-        readme = dest / "README.md"
-        readme.write_text("user edit\n", encoding="utf-8")
-        third, _out3, err3 = _install_main(dest)
-        assert third != 0
-        payload = json.loads(err3)
-        assert payload["code"] == "DIRTY"
-        assert readme.read_text(encoding="utf-8") == "user edit\n"
-    finally:
-        for key, value in saved.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
+    env = {**os.environ, **_local_origin_env(origin)}
+    env.pop("YY_FLOW_GIT_ARGV", None)
+    first, out, err = _install_main(dest, env)
+    assert first == 0, err
+    assert json.loads(out)["ok"] is True
+    assert (dest / "scripts" / "mcp_server.py").is_file()
+    assert (dest / ".yy-flow-shared").is_file()
+    assert (dest / "install-record.json").is_file()
+    second, out2, err2 = _install_main(dest, env)
+    assert second == 0, err2
+    assert json.loads(out2)["ok"] is True
+    readme = dest / "README.md"
+    readme.write_text("user edit\n", encoding="utf-8")
+    third, _out3, err3 = _install_main(dest, env)
+    assert third != 0
+    payload = json.loads(err3)
+    assert payload["code"] == "DIRTY"
+    assert readme.read_text(encoding="utf-8") == "user edit\n"
     after_config = gitconfig.read_bytes() if gitconfig.is_file() else None
     assert after_config == before_config
 
