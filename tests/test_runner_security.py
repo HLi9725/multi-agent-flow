@@ -640,7 +640,7 @@ def test_qa_test_command_security_and_path_boundary_validation(tmp_path, monkeyp
     # 5. 合法受控命令通过
     ok, err, args = _validate_qa_test_command("python -m pytest tests/ -q", worktree_dir)
     assert ok is True
-    assert args == [os.path.realpath(sys.executable), "-m", "pytest", "tests/", "-q"]
+    assert args == [os.path.abspath(sys.executable), "-m", "pytest", "tests/", "-q"]
 
     trusted_tools = tmp_path / "trusted-tools"
     trusted_tools.mkdir()
@@ -722,7 +722,7 @@ def test_qa_test_command_security_and_path_boundary_validation(tmp_path, monkeyp
         worktree_dir,
     )
     assert ok is True
-    assert args[0] == os.path.realpath(sys.executable)
+    assert args[0] == os.path.abspath(sys.executable)
 
     fake_python = tmp_path / "outside" / "python.exe"
     fake_python.parent.mkdir()

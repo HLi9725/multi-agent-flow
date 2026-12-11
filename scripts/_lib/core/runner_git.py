@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import hashlib
+import ntpath
 import os
 import re
 import subprocess
@@ -88,7 +89,7 @@ def _win_fs_path(path: str) -> str:
     """Apply Windows extended-length prefix when a path approaches MAX_PATH (260)."""
     if not sys.platform.startswith("win"):
         return path
-    abs_path = os.path.abspath(path)
+    abs_path = ntpath.abspath(path)
     if abs_path.startswith("\\\\?\\") or len(abs_path) < 240:
         return abs_path
     if abs_path.startswith("\\\\"):
